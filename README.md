@@ -71,6 +71,19 @@ ai-code-review-agent/
 
 No third-party Python packages are required (the CLI uses the standard library).
 
+## Install
+
+```powershell
+# straight from GitHub (works today)
+pip install "git+https://github.com/Harshavardhini255/ai-code-review-agent.git"
+
+# or download the wheel from the latest release
+pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_cli-0.1.0-py3-none-any.whl
+```
+
+> On Windows, if an Application Control policy blocks the generated `aicr.exe`, use
+> `python -m ai_code_review_agent ...` instead — same commands, no launcher.
+
 ## Setup (Windows / PowerShell)
 
 ```powershell
