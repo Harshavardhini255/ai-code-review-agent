@@ -1,7 +1,7 @@
 # AI Code Review Agent
 
 [![AI code review](https://github.com/Harshavardhini255/ai-code-review-agent/actions/workflows/code-review.yml/badge.svg)](https://github.com/Harshavardhini255/ai-code-review-agent/actions/workflows/code-review.yml)
-[![PyPI](https://img.shields.io/pypi/v/aicr-cli.svg)](https://pypi.org/project/aicr-cli/)
+[![PyPI](https://img.shields.io/pypi/v/aicr-review.svg)](https://pypi.org/project/aicr-review/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 
@@ -76,13 +76,13 @@ No third-party Python packages are required (the CLI uses the standard library).
 
 ```powershell
 # from PyPI
-pip install aicr-cli
+pip install aicr-review
 
 # or straight from GitHub
 pip install "git+https://github.com/Harshavardhini255/ai-code-review-agent.git"
 
 # or download the wheel from the latest release
-pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_cli-0.1.3-py3-none-any.whl
+pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_review-0.1.4-py3-none-any.whl
 ```
 
 Docker (no Python needed):
