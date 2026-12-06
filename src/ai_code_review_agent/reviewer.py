@@ -1,0 +1,200 @@
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any
+
+from .prompts import SYSTEM_PROMPT, build_user_prompt
+
+DEFAULT_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_MODEL = "gpt-4o-mini"
+
+
+class ReviewError(RuntimeError):
+    """Raised when the review cannot be completed."""
+
+
+@dataclass
+class Finding:
+    severity: str
+    category: str
+    location: str
+    issue: str
+    evidence: str
+    suggestion: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Finding":
+        return cls(
+            severity=str(data.get("severity", "medium")).lower(),
+            category=str(data.get("category", "other")),
+            location=str(data.get("location", "general")),
+            issue=str(data.get("issue", "")).strip(),
+            evidence=str(data.get("evidence", "")).strip(),
+            suggestion=str(data.get("suggestion", "")).strip(),
+        )
+
+
+@dataclass
+class ReviewResult:
+    summary: str
+    findings: list[Finding] = field(default_factory=list)
+    verdict: str = "comment"
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ReviewResult":
+        findings = [Finding.from_dict(f) for f in data.get("findings", []) if isinstance(f, dict)]
+        return cls(
+            summary=str(data.get("summary", "")).strip(),
+            findings=findings,
+            verdict=str(data.get("verdict", "comment")).strip().lower(),
+            raw=data,
+        )
+
+
+def _load_dotenv() -> None:
+    """Load a local .env file if present (simple KEY=VALUE parser)."""
+    env_path = os.path.join(os.getcwd(), ".env")
+    if not os.path.exists(env_path):
+        return
+    try:
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if key and key not in os.environ:
+                    os.environ[key] = value
+    except OSError:
+        # .env is optional; ignore read issues.
+        return
+
+
+def _get_config(api_key: str | None, base_url: str | None, model: str | None) -> tuple[str, str, str]:
+    _load_dotenv()
+    key = api_key or os.environ.get("AICR_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    if not key:
+        raise ReviewError(
+            "No API key found. Set AICR_API_KEY (or OPENAI_API_KEY) in your environment or in a .env file. "
+            "See .env.example."
+        )
+    url = (base_url or os.environ.get("AICR_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
+    mdl = model or os.environ.get("AICR_MODEL") or DEFAULT_MODEL
+    return key, url, mdl
+
+
+def _extract_json(text: str) -> dict[str, Any]:
+    text = text.strip()
+    # Strip markdown fences if the model wrapped the JSON.
+    if text.startswith("```"):
+        lines = text.splitlines()
+        # drop first fence line and possible trailing fence
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    # Try direct parse first.
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    # Fallback: find the first JSON object in the text.
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        try:
+            obj = json.loads(text[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError as exc:
+            raise ReviewError(f"Model returned invalid JSON: {exc}") from exc
+    raise ReviewError("Model response did not contain a JSON object.")
+
+
+def call_llm(*, system: str, user: str, api_key: str, base_url: str, model: str, timeout: int = 60) -> str:
+    endpoint = f"{base_url}/chat/completions"
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            # Some providers sit behind Cloudflare, which rejects urllib's
+            # default User-Agent with "error code: 1010".
+            "User-Agent": "aicr/0.1",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise ReviewError(f"API request failed ({exc.code}): {detail[:500]}") from exc
+    except urllib.error.URLError as exc:
+        raise ReviewError(f"Could not reach the API at {endpoint}: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise ReviewError(
+            f"The API request timed out after {timeout}s. "
+            "If you're using a local model, make sure it's running and loaded (e.g., run `ollama run <model> \"ok\"` once), "
+            "or retry with a larger --timeout."
+        ) from exc
+
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise ReviewError(f"API returned non-JSON response: {body[:300]}") from exc
+
+    try:
+        return parsed["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ReviewError(f"Unexpected API response shape: {json.dumps(parsed)[:500]}") from exc
+
+
+def review_code(
+    *,
+    filename: str,
+    code: str = "",
+    diff: str | None = None,
+    context: str | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    timeout: int = 60,
+) -> ReviewResult:
+    """Review code or a diff and return structured findings."""
+    if not code and not diff:
+        raise ReviewError("Nothing to review: provide code, a diff, or both.")
+
+    key, url, mdl = _get_config(api_key, base_url, model)
+    user_prompt = build_user_prompt(filename=filename, code=code, diff=diff, context=context)
+    content = call_llm(
+        system=SYSTEM_PROMPT,
+        user=user_prompt,
+        api_key=key,
+        base_url=url,
+        model=mdl,
+        timeout=timeout,
+    )
+    parsed = _extract_json(content)
+    return ReviewResult.from_dict(parsed)

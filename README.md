@@ -1,0 +1,156 @@
+# AI Code Review Agent
+
+An AI-powered CLI that automatically reviews code and reports potential problems.
+
+It checks for:
+- Coding mistakes and bugs
+- Incorrect function calls (wrong names, arguments, or return usage)
+- Missing conditions and edge cases
+- Errors caused by changes in other parts of the program (diff-aware review)
+- Security and logic issues
+
+## How it works
+
+1. You point the agent at a source file or a git diff.
+2. The agent sends the code (and diff, when available) to an LLM with a code-review prompt.
+3. The model returns structured findings (severity, location, issue, evidence, suggestion).
+4. The CLI prints a readable report or JSON.
+
+The agent uses any **OpenAI-compatible Chat Completions API** (OpenAI, Azure OpenAI-compatible endpoints, local servers like Ollama/vLLM with a compatible API, etc.).
+
+## Project structure
+
+```
+ai-code-review-agent/
+  pyproject.toml
+  .env.example
+  src/ai_code_review_agent/
+    cli.py        # CLI entry point (aicr)
+    reviewer.py   # LLM call + response parsing
+    prompts.py    # Review prompt
+    git_utils.py  # Git diff helpers
+  tests/
+    test_reviewer.py
+```
+
+## Requirements
+
+- Python 3.10+
+- An API key for an OpenAI-compatible LLM endpoint
+
+No third-party Python packages are required (the CLI uses the standard library).
+
+## Setup (Windows / PowerShell)
+
+```powershell
+cd C:\Users\Dell\ai-code-review-agent
+
+# (optional) create a virtual environment
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# install the CLI
+pip install -e .
+
+# configure your API key
+Copy-Item .env.example .env
+# then edit .env and set AICR_API_KEY
+```
+
+Environment variables (or `.env` in the working directory):
+
+| Variable | Description | Default |
+|---|---|---|
+| `AICR_API_KEY` | API key (also falls back to `OPENAI_API_KEY`) | required |
+| `AICR_BASE_URL` | OpenAI-compatible base URL | `https://api.openai.com/v1` |
+| `AICR_MODEL` | Model name | `gpt-4o-mini` |
+
+## Usage
+
+### Review a file
+
+```powershell
+aicr review path\to\file.py
+```
+
+Include the file's git diff for change-aware review (helps catch regressions):
+
+```powershell
+aicr review path\to\file.py --with-diff
+```
+
+Pass extra context (e.g., a related file the change depends on):
+
+```powershell
+aicr review path\to\file.py --with-diff --context path\to\related_file.py
+```
+
+### Review git changes (diff)
+
+```powershell
+# unstaged changes (falls back to staged if none)
+aicr diff
+
+# staged changes only
+aicr diff --staged
+
+# limit to one file
+aicr diff --path src\app.py
+```
+
+### Output formats
+
+```powershell
+# human-readable report (default)
+aicr review src\app.py
+
+# JSON (useful for CI/scripts)
+aicr review src\app.py --format json
+```
+
+### Useful options
+
+```powershell
+aicr review src\app.py --model gpt-4o --base-url https://api.openai.com/v1
+aicr review src\app.py --api-key YOUR_KEY
+```
+
+## Example output
+
+```
+AI CODE REVIEW REPORT
+Target: src/calculator.py
+Verdict: REQUEST_CHANGES
+
+Summary:
+The divide function does not handle division by zero and will raise at runtime.
+
+Findings (1):
+----------------------------------------------------------------------
+1. [HIGH] [missing-condition] src/calculator.py: divide()
+   Issue: Division by zero is not handled.
+   Evidence: return a / b
+   Suggestion: Check for b == 0 and raise a clear error or return a safe value.
+----------------------------------------------------------------------
+Totals: high=1, medium=0, low=0, total=1
+```
+
+## Exit codes
+
+- `0` - no blocking issues (`approve` / `comment`)
+- `1` - issues found that request changes
+- `2` - tool/config error (missing key, file not found, API error)
+
+## Running tests
+
+```powershell
+python -m pip install pytest
+python -m pytest -q
+```
+
+## Notes / limitations
+
+- Review quality depends on the model you configure.
+- The agent reviews the code you provide; it does not execute it.
+- For large files/diffs, consider reviewing specific files to stay within model context limits.
+- Treat API keys as secrets; do not commit `.env`.
