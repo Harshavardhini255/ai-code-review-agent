@@ -1,6 +1,7 @@
 # AI Code Review Agent
 
 [![AI code review](https://github.com/Harshavardhini255/ai-code-review-agent/actions/workflows/code-review.yml/badge.svg)](https://github.com/Harshavardhini255/ai-code-review-agent/actions/workflows/code-review.yml)
+[![PyPI](https://img.shields.io/pypi/v/aicr-cli.svg)](https://pypi.org/project/aicr-cli/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 
@@ -74,11 +75,21 @@ No third-party Python packages are required (the CLI uses the standard library).
 ## Install
 
 ```powershell
-# straight from GitHub (works today)
+# from PyPI
+pip install aicr-cli
+
+# or straight from GitHub
 pip install "git+https://github.com/Harshavardhini255/ai-code-review-agent.git"
 
 # or download the wheel from the latest release
-pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_cli-0.1.0-py3-none-any.whl
+pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_cli-0.1.3-py3-none-any.whl
+```
+
+Docker (no Python needed):
+
+```powershell
+docker run --rm -e AICR_API_KEY=your_key -v "${PWD}:/work" -w /work `
+  ghcr.io/harshavardhini255/ai-code-review-agent review app.py
 ```
 
 > On Windows, if an Application Control policy blocks the generated `aicr.exe`, use
