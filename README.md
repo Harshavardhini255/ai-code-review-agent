@@ -143,6 +143,14 @@ Totals: high=1, medium=0, low=0, total=1
 
 ## Running tests
 
+No dependencies needed:
+
+```powershell
+python tests/run_tests.py
+```
+
+Or with pytest, if you have it:
+
 ```powershell
 python -m pip install pytest
 python -m pytest -q
