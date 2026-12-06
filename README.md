@@ -1,5 +1,9 @@
 # AI Code Review Agent
 
+[![AI code review](https://github.com/Harshavardhini255/ai-code-review-agent/actions/workflows/code-review.yml/badge.svg)](https://github.com/Harshavardhini255/ai-code-review-agent/actions/workflows/code-review.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+
 An AI-powered CLI that automatically reviews code and reports potential problems.
 
 It checks for:
