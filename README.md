@@ -22,6 +22,33 @@ It checks for:
 
 The agent uses any **OpenAI-compatible Chat Completions API** (OpenAI, Azure OpenAI-compatible endpoints, local servers like Ollama/vLLM with a compatible API, etc.).
 
+## Sample output
+
+```
+$ aicr review examples/buggy.py
+
+========================================================================
+AI CODE REVIEW REPORT
+========================================================================
+Target: examples/buggy.py
+Verdict: REQUEST_CHANGES
+
+Findings (2):
+------------------------------------------------------------------------
+1. [HIGH] [bug] examples/buggy.py:7-12
+   Issue: add_item uses a mutable default argument (items=[]), so the
+          same list is reused across calls.
+   Suggestion: use items=None, then create a new list inside the function.
+
+2. [HIGH] [logic] examples/buggy.py:14-19
+   Issue: average_rating skips the last item and divides by zero on input.
+   Suggestion: iterate the whole list and guard the empty case.
+------------------------------------------------------------------------
+Totals: high=2, medium=0, low=0, total=2
+```
+
+Exit code `1` means "changes requested" — useful in scripts and CI.
+
 ## Project structure
 
 ```
