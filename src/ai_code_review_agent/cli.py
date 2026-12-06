@@ -107,7 +107,9 @@ def cmd_review(args: argparse.Namespace) -> int:
 
 def cmd_diff(args: argparse.Namespace) -> int:
     try:
-        if args.staged:
+        if args.base:
+            diff_result = get_diff(base=args.base, path=args.path)
+        elif args.staged:
             diff_result = get_diff(staged=True, path=args.path)
         else:
             diff_result = get_working_diff(path=args.path)
@@ -157,6 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_diff = sub.add_parser("diff", help="Review git changes (unstaged by default, falls back to staged)")
     p_diff.add_argument("--staged", action="store_true", help="Review staged changes only")
+    p_diff.add_argument("--base", help="Review this ref's merge-base to HEAD (e.g. origin/main); for CI pull requests")
     p_diff.add_argument("--path", help="Limit diff review to a specific file")
     _add_common_options(p_diff)
     p_diff.set_defaults(func=cmd_diff)

@@ -41,12 +41,27 @@ def is_git_repo(cwd: str | None = None) -> bool:
         return False
 
 
-def get_diff(*, staged: bool = False, path: str | None = None, cwd: str | None = None) -> DiffResult:
-    """Return a git diff. If staged is True, returns staged changes; otherwise unstaged."""
-    args = ["diff"]
-    source = "staged" if staged else "unstaged"
-    if staged:
-        args.append("--staged")
+def get_diff(
+    *,
+    staged: bool = False,
+    path: str | None = None,
+    cwd: str | None = None,
+    base: str | None = None,
+) -> DiffResult:
+    """Return a git diff.
+
+    - `base` set: everything from merge-base(base, HEAD) to HEAD (PR/CI use).
+    - `staged`: staged changes only.
+    - otherwise: unstaged changes.
+    """
+    if base:
+        args = ["diff", f"{base}...HEAD"]
+        source = f"{base}...HEAD"
+    else:
+        args = ["diff"]
+        source = "staged" if staged else "unstaged"
+        if staged:
+            args.append("--staged")
     if path:
         args.extend(["--", path])
     diff = _run_git(args, cwd=cwd)
