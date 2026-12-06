@@ -50,15 +50,10 @@ jobs:
     needs: build
     # Publish only real tags, never a manual dispatch.
     if: startsWith(github.ref, 'refs/tags/')
-    # Soft-fail until the PyPI trusted publisher is configured, so a tag
-    # still produces a green release. Remove this line once publishing works.
-    continue-on-error: true
     runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/p/aicr-cli
-    permissions:
-      id-token: write # Trusted Publishing (OIDC) - no API token stored
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -69,5 +64,5 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
-          # Token alternative: add a PYPI_API_TOKEN secret and uncomment
-          # password: ${{ secrets.PYPI_API_TOKEN }}
+          # Account-scoped token stored as a repo secret; never in the repo.
+          password: ${{ secrets.PYPI_API_TOKEN }}
