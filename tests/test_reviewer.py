@@ -1,7 +1,7 @@
 import json
 
 from ai_code_review_agent.prompts import build_user_prompt
-from ai_code_review_agent.reviewer import ReviewResult, _extract_json
+from ai_code_review_agent.reviewer import ReviewResult, _extract_json, suggested_delay
 
 
 def test_build_user_prompt_includes_code_and_diff():
@@ -30,6 +30,22 @@ def test_extract_json_fenced():
 ```"""
     data = _extract_json(fenced)
     assert data["summary"] == "ok"
+
+
+def test_suggested_delay_prefers_retry_after_header():
+    assert suggested_delay("", 0, "4") == 4.0
+    assert suggested_delay("", 0, "not-a-number") == 1.0
+
+
+def test_suggested_delay_parses_provider_hint():
+    detail = 'Rate limit reached ... Please try again in 3.2625s. Need more tokens?'
+    assert round(suggested_delay(detail, 0), 4) == 3.5125
+
+
+def test_suggested_delay_falls_back_to_backoff():
+    assert suggested_delay("", 0) == 1.0
+    assert suggested_delay("", 3) == 8.0
+    assert suggested_delay("", 10) == 16.0
 
 
 def test_review_result_from_dict():

@@ -1,0 +1,42 @@
+name: Accuracy eval
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 1" # Mondays 05:00 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install
+        run: python -m pip install -e .
+
+      - name: Score known cases
+        env:
+          AICR_API_KEY: ${{ secrets.AICR_API_KEY }}
+          AICR_BASE_URL: https://api.groq.com/openai/v1
+          AICR_MODEL: openai/gpt-oss-120b
+        run: |
+          set +e
+          python evals/run_eval.py --delay 2 | tee eval.txt
+          rc=${PIPESTATUS[0]}
+
+          {
+            echo "### Accuracy eval"
+            echo ""
+            echo '```'
+            cat eval.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$rc"

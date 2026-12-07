@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -11,6 +13,8 @@ from .prompts import SYSTEM_PROMPT, build_user_prompt
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+MAX_RETRIES = 3
 
 
 class ReviewError(RuntimeError):
@@ -121,6 +125,22 @@ def _extract_json(text: str) -> dict[str, Any]:
     raise ReviewError("Model response did not contain a JSON object.")
 
 
+def suggested_delay(detail: str, attempt: int, retry_after: str | None = None) -> float:
+    """Pick how long to wait before retrying a rate-limited request."""
+    if retry_after:
+        try:
+            return max(0.0, min(float(retry_after), 30.0))
+        except ValueError:
+            pass
+    match = re.search(r"try again in ([\d.]+)\s*s", detail, re.IGNORECASE)
+    if match:
+        try:
+            return min(float(match.group(1)) + 0.25, 30.0)
+        except ValueError:
+            pass
+    return float(min(2**attempt, 16))
+
+
 def call_llm(*, system: str, user: str, api_key: str, base_url: str, model: str, timeout: int = 60) -> str:
     endpoint = f"{base_url}/chat/completions"
     payload = {
@@ -145,20 +165,27 @@ def call_llm(*, system: str, user: str, api_key: str, base_url: str, model: str,
         },
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise ReviewError(f"API request failed ({exc.code}): {detail[:500]}") from exc
-    except urllib.error.URLError as exc:
-        raise ReviewError(f"Could not reach the API at {endpoint}: {exc.reason}") from exc
-    except TimeoutError as exc:
-        raise ReviewError(
-            f"The API request timed out after {timeout}s. "
-            "If you're using a local model, make sure it's running and loaded (e.g., run `ollama run <model> \"ok\"` once), "
-            "or retry with a larger --timeout."
-        ) from exc
+
+    body = ""
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8")
+            break
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            if exc.code in RETRYABLE_STATUS and attempt < MAX_RETRIES:
+                time.sleep(suggested_delay(detail, attempt, exc.headers.get("Retry-After") if exc.headers else None))
+                continue
+            raise ReviewError(f"API request failed ({exc.code}): {detail[:500]}") from exc
+        except urllib.error.URLError as exc:
+            raise ReviewError(f"Could not reach the API at {endpoint}: {exc.reason}") from exc
+        except TimeoutError as exc:
+            raise ReviewError(
+                f"The API request timed out after {timeout}s. "
+                "If you're using a local model, make sure it's running and loaded (e.g., run `ollama run <model> \"ok\"` once), "
+                "or retry with a larger --timeout."
+            ) from exc
 
     try:
         parsed = json.loads(body)
