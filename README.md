@@ -84,7 +84,7 @@ pip install aicr-review
 pip install "git+https://github.com/Harshavardhini255/ai-code-review-agent.git"
 
 # or download the wheel from the latest release
-pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_review-0.3.0-py3-none-any.whl
+pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_review-0.3.1-py3-none-any.whl
 ```
 
 Docker (no Python needed):
