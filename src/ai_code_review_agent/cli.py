@@ -142,6 +142,21 @@ def cmd_diff(args: argparse.Namespace) -> int:
     return 1 if result.verdict == "request_changes" else 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .webui import serve
+
+    serve(
+        host=args.host,
+        port=args.port,
+        model=args.model,
+        base_url=args.base_url,
+        api_key=args.api_key,
+        timeout=args.timeout,
+        open_browser=args.open,
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aicr",
@@ -163,6 +178,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--path", help="Limit diff review to a specific file")
     _add_common_options(p_diff)
     p_diff.set_defaults(func=cmd_diff)
+
+    p_serve = sub.add_parser("serve", help="Start a local web UI for reviews")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=8765, help="Port, 0 picks a free one (default: 8765)")
+    p_serve.add_argument("--open", action="store_true", help="Open the browser after starting")
+    p_serve.add_argument("--model", help="Model name (default: AICR_MODEL or gpt-4o-mini)")
+    p_serve.add_argument("--base-url", help="API base URL (default: AICR_BASE_URL or https://api.openai.com/v1)")
+    p_serve.add_argument("--api-key", help="API key (default: AICR_API_KEY or OPENAI_API_KEY)")
+    p_serve.add_argument("--timeout", type=int, default=60, help="API timeout in seconds (default: 60)")
+    p_serve.set_defaults(func=cmd_serve)
 
     return parser
 
