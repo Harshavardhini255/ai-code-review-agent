@@ -22,3 +22,19 @@ def test_compare_defaults_to_all_three_modes():
 def test_diff_mode_can_be_disabled():
     args = build_parser().parse_args(["diff", "--mode", "diff"])
     assert args.mode == "diff"
+
+
+def test_agent_commands_parse():
+    agent = build_parser().parse_args(["agent", "review the current diff"])
+    assert agent.func.__name__ == "cmd_agent"
+    assert agent.max_steps == 6
+    assert agent.root == "."
+
+    adk = build_parser().parse_args(["adk", "review the diff"])
+    assert adk.func.__name__ == "cmd_adk"
+
+    mcp = build_parser().parse_args(["mcp"])
+    assert mcp.transport == "stdio"
+
+    tools = build_parser().parse_args(["tools"])
+    assert tools.func.__name__ == "cmd_tools"

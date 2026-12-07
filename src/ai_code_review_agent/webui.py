@@ -17,14 +17,19 @@ import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from . import __version__
+from .impact import analyze_diff
+from .modes import run_comparison
 from .reviewer import DEFAULT_MODEL, ReviewError, ReviewResult, _get_config, review_code
+from .toolbox import build_compare_payload, build_impact_payload
 
 MAX_BODY_BYTES = 512 * 1024
 MAX_CODE_CHARS = 120_000
+MAX_DIFF_CHARS = 400_000
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -298,6 +303,61 @@ PAGE = r"""<!doctype html>
     font-size: 11.5px;
     color: var(--muted);
   }
+  input.root { flex: 0 1 200px; }
+  .impact-group { margin-top: 20px; }
+  .impact-group h3 {
+    margin: 0 0 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .impact-group ul { list-style: none; margin: 0; padding: 0; }
+  .impact-group li {
+    padding: 7px 0 7px 12px;
+    border-left: 2px solid var(--rule-dark);
+    border-bottom: 1px solid var(--rule);
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .impact-group li:last-child { border-bottom: 0; }
+  .impact-group li .where { color: var(--muted); }
+  .impact-group li pre {
+    margin: 7px 0 0;
+    padding: 8px 10px;
+    background: var(--wash);
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: #4a4658;
+    white-space: pre-wrap;
+    overflow-x: auto;
+  }
+  table.cmp {
+    width: 100%;
+    margin-top: 16px;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  table.cmp th, table.cmp td {
+    padding: 7px 8px;
+    text-align: right;
+    border-bottom: 1px solid var(--rule);
+  }
+  table.cmp th:first-child, table.cmp td:first-child { text-align: left; }
+  table.cmp th {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: var(--muted);
+    border-bottom-color: var(--rule-dark);
+  }
+  table.cmp tr.best td { color: #1f6b3a; }
   .hidden { display: none !important; }
   @media (max-width: 880px) {
     main { grid-template-columns: 1fr; }
@@ -320,6 +380,7 @@ __NOTICE__
         <button id="tab-diff" type="button" role="tab" aria-selected="false" data-mode="diff">diff</button>
       </div>
       <input id="filename" type="text" value="example.py" spellcheck="false" autocomplete="off" aria-label="File name">
+      <input id="root" class="root hidden" type="text" placeholder="project root (optional)" spellcheck="false" autocomplete="off" aria-label="Project root for impact analysis">
       <button id="open" class="plain" type="button">open</button>
       <button id="example" class="plain" type="button">example</button>
       <input id="file" type="file" class="hidden" aria-hidden="true" tabindex="-1">
@@ -328,6 +389,8 @@ __NOTICE__
     <div class="bar bottom">
       <button id="clear" class="plain" type="button">clear</button>
       <span id="counter" class="count">0 chars</span>
+      <button id="run-impact" class="plain hidden" type="button">impact</button>
+      <button id="run-compare" class="plain hidden" type="button">compare 3 modes</button>
       <span id="meta" class="hint">ctrl + enter</span>
       <button id="run" class="solid" type="button">Review</button>
     </div>
@@ -350,6 +413,25 @@ __NOTICE__
         <button id="copy" class="plain copy" type="button">copy as markdown</button>
       </div>
       <div id="findings"></div>
+    </div>
+    <div id="impact" class="hidden">
+      <div class="verdict">
+        <strong>impact analysis</strong>
+        <time id="impact-meta"></time>
+      </div>
+      <p id="impact-summary" class="summary"></p>
+      <p id="impact-tokens" class="totals"></p>
+      <div id="impact-changed" class="impact-group"></div>
+      <div id="impact-callers" class="impact-group"></div>
+    </div>
+    <div id="compare" class="hidden">
+      <div class="verdict">
+        <strong>three-way comparison</strong>
+        <time id="compare-meta"></time>
+      </div>
+      <p id="compare-summary" class="summary"></p>
+      <table id="compare-table" class="cmp"></table>
+      <p class="totals">caller bug = a finding located in a caller file, which is never part of the diff.</p>
     </div>
   </section>
 </main>
@@ -434,6 +516,7 @@ __NOTICE__
       ? "Paste a unified diff (git diff output), or drop a .patch file."
       : "Paste code here, drop a file, or use open.";
     tabs.forEach((tab) => tab.setAttribute("aria-selected", String(tab.dataset.mode === mode)));
+    ["root", "run-impact", "run-compare"].forEach((id) => $(id).classList.toggle("hidden", mode !== "diff"));
     updateCount();
     save();
   }
@@ -451,9 +534,12 @@ __NOTICE__
     } catch (err) { /* ignore a corrupt draft */ }
   }
 
+  function hidePanels() {
+    ["empty", "report", "impact", "compare", "error"].forEach((id) => $(id).classList.add("hidden"));
+  }
+
   function showError(message) {
-    $("empty").classList.add("hidden");
-    $("report").classList.add("hidden");
+    hidePanels();
     $("error").classList.remove("hidden");
     $("error").textContent = message;
   }
@@ -582,7 +668,7 @@ __NOTICE__
   }
 
   function setBusy(on) {
-    [run, $("open"), $("example"), $("clear")].forEach((button) => { button.disabled = on; });
+    [run, $("open"), $("example"), $("clear"), $("run-impact"), $("run-compare")].forEach((button) => { button.disabled = on; });
     tabs.forEach((tab) => { tab.disabled = on; });
     run.textContent = on ? "Reviewing" : "Review";
     if (on) {
@@ -636,6 +722,8 @@ __NOTICE__
   function render(data) {
     $("empty").classList.add("hidden");
     $("error").classList.add("hidden");
+    $("impact").classList.add("hidden");
+    $("compare").classList.add("hidden");
     $("report").classList.remove("hidden");
 
     const verdict = $("verdict");
@@ -664,6 +752,142 @@ __NOTICE__
     $("tools").classList.toggle("hidden", !data.findings.length);
     paintFilters();
     paintFindings();
+  }
+
+  function impactRequest() {
+    buffers[mode] = text.value;
+    if (mode !== "diff") {
+      showError("Impact analysis runs on a diff. Switch to the diff tab first.");
+      return false;
+    }
+    if (!buffers.diff.trim()) {
+      showError("Paste a diff to analyze.");
+      return false;
+    }
+    return true;
+  }
+
+  function renderImpact(data) {
+    hidePanels();
+    $("impact").classList.remove("hidden");
+    const count = data.callers.length;
+    $("impact-meta").textContent = data.changed.length + " changed · " + count + (count === 1 ? " caller" : " callers");
+    $("impact-summary").textContent = "Project root: " + data.root;
+    $("impact-tokens").textContent = [
+      "patch ~" + data.diff_tokens.toLocaleString(),
+      "smart context ~" + data.context_tokens.toLocaleString(),
+      "smart prompt ~" + data.smart_prompt_tokens.toLocaleString(),
+      "full prompt ~" + data.full_prompt_tokens.toLocaleString()
+    ].join("  ·  ");
+
+    const changed = $("impact-changed");
+    changed.replaceChildren();
+    changed.appendChild(el("h3", null, "changed functions (" + data.changed.length + ")"));
+    const changedList = el("ul");
+    if (!data.changed.length) changedList.appendChild(el("li", null, "No changed Python functions found in this diff."));
+    data.changed.forEach((fn) => {
+      const li = el("li");
+      li.appendChild(document.createTextNode(fn.name));
+      li.appendChild(el("span", "where", "  " + fn.path + ":" + fn.start + "-" + fn.end));
+      changedList.appendChild(li);
+    });
+    changed.appendChild(changedList);
+
+    const callers = $("impact-callers");
+    callers.replaceChildren();
+    callers.appendChild(el("h3", null, "impacted callers (" + data.callers.length + ")"));
+    const callerList = el("ul");
+    if (!data.callers.length) callerList.appendChild(el("li", null, "No callers of the changed functions were found."));
+    data.callers.forEach((caller) => {
+      const li = el("li");
+      li.appendChild(document.createTextNode(caller.path + ":" + caller.line + "  "));
+      li.appendChild(el("span", "where", caller.function + " → " + caller.target));
+      if (caller.source) {
+        const pre = el("pre");
+        pre.textContent = caller.source;
+        li.appendChild(pre);
+      }
+      callerList.appendChild(li);
+    });
+    callers.appendChild(callerList);
+  }
+
+  function renderCompare(data) {
+    hidePanels();
+    $("compare").classList.remove("hidden");
+    $("compare-meta").textContent = data.model || "";
+    $("compare-summary").textContent =
+      data.changed + " changed function(s) · " + data.callers +
+      " caller(s) · the same patch reviewed with three context strategies.";
+
+    const table = $("compare-table");
+    table.replaceChildren();
+    const head = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    ["mode", "findings", "high", "caller bug", "prompt tokens", "seconds"].forEach((label) => {
+      const th = document.createElement("th");
+      th.textContent = label;
+      headRow.appendChild(th);
+    });
+    head.appendChild(headRow);
+    table.appendChild(head);
+
+    const body = document.createElement("tbody");
+    data.modes.forEach((row) => {
+      const tr = document.createElement("tr");
+      if (row.caller_bug) tr.className = "best";
+      [
+        row.mode,
+        String(row.findings),
+        String(row.high),
+        row.caller_bug ? "yes" : "no",
+        (row.estimated ? "~" : "") + row.prompt_tokens.toLocaleString(),
+        row.seconds.toFixed(2)
+      ].forEach((value) => {
+        const td = document.createElement("td");
+        td.textContent = value;
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+  }
+
+  async function postJson(path, body) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-AICR-Token": TOKEN },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json().catch(() => ({ ok: false, error: "Server returned HTTP " + res.status + "." }));
+    if (!data.ok) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+
+  async function submitImpact() {
+    if (!impactRequest()) return;
+    const body = { diff: buffers.diff, root: $("root").value.trim(), filename: currentName() };
+    setBusy(true);
+    try {
+      renderImpact(await postJson("/api/impact", body));
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitCompare() {
+    if (!impactRequest()) return;
+    const body = { diff: buffers.diff, root: $("root").value.trim(), filename: currentName(), modes: "diff,full,smart" };
+    setBusy(true);
+    try {
+      renderCompare(await postJson("/api/compare", body));
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function submit() {
@@ -723,6 +947,8 @@ __NOTICE__
     try { localStorage.removeItem(DRAFT_KEY); } catch (err) { /* ignore */ }
     $("error").classList.add("hidden");
     $("report").classList.add("hidden");
+    $("impact").classList.add("hidden");
+    $("compare").classList.add("hidden");
     $("empty").classList.remove("hidden");
     updateCount();
     text.focus();
@@ -743,6 +969,8 @@ __NOTICE__
   });
 
   run.addEventListener("click", submit);
+  $("run-impact").addEventListener("click", submitImpact);
+  $("run-compare").addEventListener("click", submitCompare);
   text.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
@@ -841,6 +1069,57 @@ def validate_payload(data: Any) -> dict[str, str]:
     return {"filename": filename, "code": code, "diff": diff}
 
 
+def _resolve_root(data: dict[str, Any], default_root: str) -> str:
+    raw = data.get("root")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        candidate = default_root
+    elif not isinstance(raw, str):
+        raise ValueError("`root` must be a string.")
+    else:
+        candidate = raw
+    try:
+        resolved = Path(candidate).expanduser().resolve()
+    except OSError as exc:
+        raise ValueError(f"Could not resolve project root: {exc}") from exc
+    if not resolved.is_dir():
+        raise ValueError(f"Project root not found: {candidate}")
+    return str(resolved)
+
+
+def validate_impact_payload(data: Any, default_root: str) -> dict[str, Any]:
+    """Validate an /api/impact request body."""
+    if not isinstance(data, dict):
+        raise ValueError("Request body must be a JSON object.")
+    diff = data.get("diff", "")
+    if not isinstance(diff, str):
+        raise ValueError("`diff` must be a string.")
+    if not diff.strip():
+        raise ValueError("Paste a diff to analyze.")
+    if len(diff) > MAX_DIFF_CHARS:
+        raise ValueError(f"Diff is too large ({len(diff)} chars). The limit is {MAX_DIFF_CHARS}.")
+    return {"diff": diff, "root": _resolve_root(data, default_root)}
+
+
+def validate_compare_payload(data: Any, default_root: str) -> dict[str, Any]:
+    """Validate an /api/compare request body."""
+    fields = validate_impact_payload(data, default_root)
+    filename = str(data.get("filename") or "changes.diff").strip() or "changes.diff"
+    raw_modes = data.get("modes", "diff,full,smart")
+    if isinstance(raw_modes, str):
+        modes = [mode.strip().lower() for mode in raw_modes.split(",") if mode.strip()]
+    elif isinstance(raw_modes, list):
+        modes = [str(mode).strip().lower() for mode in raw_modes if str(mode).strip()]
+    else:
+        raise ValueError("`modes` must be a comma-separated string or a list.")
+    unknown = [mode for mode in modes if mode not in ("diff", "full", "smart")]
+    if unknown:
+        raise ValueError(f"Unknown mode(s): {', '.join(unknown)}. Choose diff, full, or smart.")
+    if not modes:
+        raise ValueError("Pick at least one review mode.")
+    fields.update(filename=filename, modes=modes)
+    return fields
+
+
 def _make_handler(options: dict[str, Any]):
     page = render_page(
         options["model_name"],
@@ -901,7 +1180,7 @@ def _make_handler(options: dict[str, Any]):
                 self._reject(HTTPStatus.NOT_FOUND, "Not found.")
 
         def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-            if self.path != "/api/review":
+            if self.path not in ("/api/review", "/api/impact", "/api/compare"):
                 self._reject(HTTPStatus.NOT_FOUND, "Not found.")
                 return
             if not self._origin_ok():
@@ -928,15 +1207,64 @@ def _make_handler(options: dict[str, Any]):
             raw = self.rfile.read(length) if length else b""
             try:
                 payload = json.loads(raw.decode("utf-8") or "{}")
-                fields = validate_payload(payload)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 self._reject(HTTPStatus.BAD_REQUEST, "Body must be valid UTF-8 JSON.")
                 return
+
+            try:
+                if self.path == "/api/review":
+                    fields = validate_payload(payload)
+                elif self.path == "/api/impact":
+                    fields = validate_impact_payload(payload, options["root"])
+                else:
+                    fields = validate_compare_payload(payload, options["root"])
             except ValueError as exc:
                 self._reject(HTTPStatus.BAD_REQUEST, str(exc))
                 return
 
             started = time.monotonic()
+
+            if self.path == "/api/impact":
+                try:
+                    impact = analyze_diff(fields["diff"], root=fields["root"])
+                except (OSError, ValueError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:  # pragma: no cover - defensive
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"Could not analyze the diff: {exc}"})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    build_impact_payload(impact, diff=fields["diff"], root=fields["root"]),
+                )
+                return
+
+            if self.path == "/api/compare":
+                try:
+                    impact = analyze_diff(fields["diff"], root=fields["root"])
+                    rows = run_comparison(
+                        diff=fields["diff"],
+                        root=fields["root"],
+                        modes=fields["modes"],
+                        filename=fields["filename"],
+                        api_key=options["api_key"],
+                        base_url=options["base_url"],
+                        model=options["model"],
+                        timeout=options["timeout"],
+                        impact=impact,
+                    )
+                except ReviewError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:  # pragma: no cover - defensive
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"Comparison failed: {exc}"})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    build_compare_payload(impact, rows, model=options["model_name"]),
+                )
+                return
+
             try:
                 result = review_code(
                     filename=fields["filename"],
@@ -986,6 +1314,7 @@ def serve(
         "timeout": timeout,
         "has_api_key": has_api_key,
         "bind_host": host,
+        "root": str(Path.cwd().resolve()),
         "token": secrets.token_urlsafe(32),
     }
 
