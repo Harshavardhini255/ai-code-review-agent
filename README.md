@@ -84,7 +84,7 @@ pip install aicr-review
 pip install "git+https://github.com/Harshavardhini255/ai-code-review-agent.git"
 
 # or download the wheel from the latest release
-pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_review-0.3.1-py3-none-any.whl
+pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_review-0.4.0-py3-none-any.whl
 ```
 
 Docker (no Python needed):
@@ -181,6 +181,8 @@ aicr serve --open
 ```
 
 That prints `http://localhost:8765/` and opens it. Paste code, press **Review** (or Ctrl+Enter), and findings appear beside it. Nothing is uploaded anywhere except the model call you already configured, and the server listens on `127.0.0.1` only.
+
+The left pane has two modes: **file** for pasting source, **diff** for a `git diff` patch (same prompt path as the `aicr diff` command). You can also drag a file onto the pane or use **open**; `.diff`/`.patch` files switch to diff mode on their own. The draft survives a refresh, and **clear** wipes it. While a review runs, the status line counts the elapsed seconds.
 
 Useful flags:
 

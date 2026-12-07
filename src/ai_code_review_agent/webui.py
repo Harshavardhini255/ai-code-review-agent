@@ -63,6 +63,7 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>aicr - code review</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23fcfcfa'/%3E%3Ctext x='3' y='12' font-family='monospace' font-size='12' fill='%23191b1f'%3Ea%3C/text%3E%3C/svg%3E">
 <style>
   :root {
     --paper: #fcfcfa;
@@ -122,6 +123,7 @@ PAGE = r"""<!doctype html>
   }
   .pane { display: flex; flex-direction: column; min-height: 0; }
   .editor { border-right: 1px solid var(--rule); }
+  .editor.dragging textarea { outline: 2px dashed var(--blue); outline-offset: -10px; }
   .bar {
     display: flex;
     align-items: center;
@@ -131,6 +133,19 @@ PAGE = r"""<!doctype html>
   }
   .bar.bottom { border-bottom: 0; border-top: 1px solid var(--rule); }
   .bar label { color: var(--muted); font-size: 12px; }
+  .tabs { display: flex; gap: 2px; margin-right: 2px; }
+  .tabs button {
+    background: none;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 5px 8px 4px;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  .tabs button:hover { color: var(--ink); }
+  .tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); }
   input[type="text"] {
     flex: 1;
     min-width: 0;
@@ -184,6 +199,7 @@ PAGE = r"""<!doctype html>
   button.solid:hover { background: #2c2f35; }
   button:disabled { opacity: .55; cursor: default; }
   .hint { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: auto; }
+  .hint.busy { color: var(--blue); }
   .count { font-family: var(--mono); font-size: 11px; color: var(--muted); }
 
   .report { padding: 22px 24px 40px; overflow: auto; }
@@ -276,21 +292,27 @@ __NOTICE__
 <main>
   <section class="pane editor">
     <div class="bar">
-      <label for="filename">file</label>
-      <input id="filename" type="text" value="example.py" spellcheck="false" autocomplete="off">
+      <div class="tabs" role="tablist" aria-label="What you are pasting">
+        <button id="tab-code" type="button" role="tab" aria-selected="true" data-mode="code">file</button>
+        <button id="tab-diff" type="button" role="tab" aria-selected="false" data-mode="diff">diff</button>
+      </div>
+      <input id="filename" type="text" value="example.py" spellcheck="false" autocomplete="off" aria-label="File name">
+      <button id="open" class="plain" type="button">open</button>
       <button id="example" class="plain" type="button">example</button>
+      <input id="file" type="file" class="hidden" aria-hidden="true" tabindex="-1">
     </div>
-    <textarea id="code" spellcheck="false" placeholder="Paste code here."></textarea>
+    <textarea id="code" spellcheck="false" placeholder="Paste code here, drop a file, or use open."></textarea>
     <div class="bar bottom">
+      <button id="clear" class="plain" type="button">clear</button>
       <span id="counter" class="count">0 chars</span>
-      <span class="hint">ctrl + enter</span>
+      <span id="meta" class="hint">ctrl + enter</span>
       <button id="run" class="solid" type="button">Review</button>
     </div>
   </section>
   <section class="pane report">
     <div id="empty" class="idle">
       <p>Nothing reviewed yet.</p>
-      <p>Paste a file on the left and press Review.</p>
+      <p>Paste a file, drop one on the left, or switch to diff to review a patch.</p>
     </div>
     <div id="error" class="error hidden"></div>
     <div id="report" class="hidden">
@@ -308,34 +330,153 @@ __NOTICE__
 <script>
   const $ = (id) => document.getElementById(id);
   const TOKEN = "__TOKEN__";
-  const code = $("code");
-  const run = $("run");
+  const LIMIT = __LIMIT__;
+  const DRAFT_KEY = "aicr.draft.v1";
 
-  const EXAMPLE = [
-    "def calculate_average(numbers):",
-    "    total = 0",
-    "    for n in numbers:",
-    "        total += n",
-    "    return total / len(numbers)",
-    "",
-    "def read_config(path):",
-    "    f = open(path, 'r')",
-    "    data = f.read()",
-    "    return data",
-    ""
-  ].join("\n");
+  const text = $("code");
+  const name = $("filename");
+  const run = $("run");
+  const meta = $("meta");
+  const pane = document.querySelector(".editor");
+  const tabs = Array.from(document.querySelectorAll(".tabs button"));
+
+  const EXAMPLES = {
+    code: [
+      "def calculate_average(numbers):",
+      "    total = 0",
+      "    for n in numbers:",
+      "        total += n",
+      "    return total / len(numbers)",
+      "",
+      "def read_config(path):",
+      "    f = open(path, 'r')",
+      "    data = f.read()",
+      "    return data",
+      ""
+    ].join("\n"),
+    diff: [
+      "diff --git a/src/calculator.py b/src/calculator.py",
+      "index 3b2c1d4..8f1e0a2 100644",
+      "--- a/src/calculator.py",
+      "+++ b/src/calculator.py",
+      "@@ -1,5 +1,7 @@",
+      " def divide(a, b):",
+      "-    return a / b",
+      "+    if b == 0:",
+      "+        raise ValueError(\"cannot divide by zero\")",
+      "+    return a / b",
+      ""
+    ].join("\n")
+  };
+
+  let mode = "code";
+  const buffers = { code: "", diff: "" };
+  let saveTimer = 0;
+  let ticker = 0;
+  let startedAt = 0;
 
   function updateCount() {
-    $("counter").textContent = code.value.length.toLocaleString() + " chars";
+    $("counter").textContent = buffers[mode].length.toLocaleString() + " chars";
   }
-  code.addEventListener("input", updateCount);
 
-  $("example").addEventListener("click", () => {
-    code.value = EXAMPLE;
-    $("filename").value = "example.py";
+  function currentName() {
+    return name.value.trim() || (mode === "diff" ? "changes.diff" : "untitled.py");
+  }
+
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      try {
+        localStorage.setItem(DRAFT_KEY, JSON.stringify({
+          mode: mode,
+          filename: name.value,
+          code: buffers.code,
+          diff: buffers.diff
+        }));
+      } catch (err) { /* private browsing, quota */ }
+    }, 250);
+  }
+
+  function setMode(next, keepText) {
+    if (keepText) buffers[mode] = text.value;
+    mode = next === "diff" ? "diff" : "code";
+    text.value = buffers[mode];
+    text.placeholder = mode === "diff"
+      ? "Paste a unified diff (git diff output), or drop a .patch file."
+      : "Paste code here, drop a file, or use open.";
+    tabs.forEach((tab) => tab.setAttribute("aria-selected", String(tab.dataset.mode === mode)));
     updateCount();
-    code.focus();
-  });
+    save();
+  }
+
+  function restore() {
+    try {
+      const raw = localStorage.getItem(DRAFT_KEY);
+      if (!raw) return;
+      const draft = JSON.parse(raw);
+      if (!draft || typeof draft !== "object") return;
+      buffers.code = typeof draft.code === "string" ? draft.code : "";
+      buffers.diff = typeof draft.diff === "string" ? draft.diff : "";
+      if (typeof draft.filename === "string" && draft.filename) name.value = draft.filename;
+      setMode(draft.mode, false);
+    } catch (err) { /* ignore a corrupt draft */ }
+  }
+
+  function showError(message) {
+    $("empty").classList.add("hidden");
+    $("report").classList.add("hidden");
+    $("error").classList.remove("hidden");
+    $("error").textContent = message;
+  }
+
+  function paintElapsed() {
+    meta.textContent = "reviewing " + ((performance.now() - startedAt) / 1000).toFixed(1) + "s";
+  }
+
+  function setBusy(on) {
+    [run, $("open"), $("example"), $("clear")].forEach((button) => { button.disabled = on; });
+    tabs.forEach((tab) => { tab.disabled = on; });
+    run.textContent = on ? "Reviewing" : "Review";
+    if (on) {
+      startedAt = performance.now();
+      meta.classList.add("busy");
+      paintElapsed();
+      ticker = setInterval(paintElapsed, 100);
+    } else {
+      clearInterval(ticker);
+      ticker = 0;
+      meta.classList.remove("busy");
+      meta.textContent = "ctrl + enter";
+    }
+  }
+
+  function looksLikeDiff(filename, body) {
+    if (/\.(diff|patch)$/i.test(filename)) return true;
+    return /^diff --git /m.test(body) || (/^--- /m.test(body) && /^\+\+\+ /m.test(body));
+  }
+
+  function loadFile(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const body = String(reader.result || "");
+      if (body.length > LIMIT) {
+        showError("That file is " + body.length.toLocaleString() + " characters. The limit is " + LIMIT.toLocaleString() + ".");
+        return;
+      }
+      buffers.code = "";
+      buffers.diff = "";
+      name.value = file.name;
+      setMode(looksLikeDiff(file.name, body) ? "diff" : "code", false);
+      buffers[mode] = body;
+      text.value = body;
+      $("error").classList.add("hidden");
+      updateCount();
+      save();
+      text.focus();
+    };
+    reader.readAsText(file);
+  }
 
   function el(tag, cls, text) {
     const node = document.createElement(tag);
@@ -397,9 +538,14 @@ __NOTICE__
   }
 
   async function submit() {
-    const body = { filename: $("filename").value || "untitled.py", code: code.value };
-    run.disabled = true;
-    run.textContent = "Reviewing";
+    buffers[mode] = text.value;
+    if (!buffers[mode].trim()) {
+      showError(mode === "diff" ? "Paste a diff to review." : "Paste some code to review.");
+      return;
+    }
+    const body = { filename: currentName() };
+    body[mode] = buffers[mode];
+    setBusy(true);
     try {
       const res = await fetch("/api/review", {
         method: "POST",
@@ -410,19 +556,85 @@ __NOTICE__
       if (!data.ok) throw new Error(data.error || ("HTTP " + res.status));
       render(data);
     } catch (err) {
-      $("error").classList.remove("hidden");
-      $("error").textContent = err.message;
-      $("empty").classList.add("hidden");
+      showError(err.message);
     } finally {
-      run.disabled = false;
-      run.textContent = "Review";
+      setBusy(false);
     }
   }
 
-  run.addEventListener("click", submit);
-  code.addEventListener("keydown", (event) => {
-    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") submit();
+  text.addEventListener("input", () => {
+    buffers[mode] = text.value;
+    updateCount();
+    save();
   });
+  name.addEventListener("input", save);
+
+  tabs.forEach((tab) => {
+    tab.addEventListener("click", () => {
+      if (tab.dataset.mode !== mode) setMode(tab.dataset.mode, true);
+      text.focus();
+    });
+  });
+
+  $("example").addEventListener("click", () => {
+    buffers[mode] = EXAMPLES[mode];
+    text.value = buffers[mode];
+    name.value = mode === "diff" ? "review.diff" : "example.py";
+    updateCount();
+    save();
+    text.focus();
+  });
+
+  $("clear").addEventListener("click", () => {
+    buffers[mode] = "";
+    text.value = "";
+    name.value = "";
+    try { localStorage.removeItem(DRAFT_KEY); } catch (err) { /* ignore */ }
+    $("error").classList.add("hidden");
+    $("report").classList.add("hidden");
+    $("empty").classList.remove("hidden");
+    updateCount();
+    text.focus();
+  });
+
+  $("open").addEventListener("click", () => $("file").click());
+  $("file").addEventListener("change", (event) => {
+    loadFile(event.target.files[0]);
+    event.target.value = "";
+  });
+
+  run.addEventListener("click", submit);
+  text.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+      event.preventDefault();
+      submit();
+    }
+  });
+
+  let dragDepth = 0;
+  ["dragenter", "dragover"].forEach((type) => {
+    pane.addEventListener(type, (event) => {
+      event.preventDefault();
+      if (type === "dragenter") dragDepth += 1;
+      pane.classList.add("dragging");
+    });
+  });
+  pane.addEventListener("dragleave", (event) => {
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) pane.classList.remove("dragging");
+  });
+  pane.addEventListener("drop", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepth = 0;
+    pane.classList.remove("dragging");
+    loadFile(event.dataTransfer.files[0]);
+  });
+  window.addEventListener("dragover", (event) => event.preventDefault());
+  window.addEventListener("drop", (event) => event.preventDefault());
+
+  restore();
   updateCount();
 </script>
 </body>
@@ -441,6 +653,7 @@ def render_page(model: str, *, has_api_key: bool = True, token: str = "") -> str
         PAGE.replace("__MODEL__", html.escape(model))
         .replace("__VERSION__", html.escape(__version__))
         .replace("__TOKEN__", html.escape(token))
+        .replace("__LIMIT__", str(MAX_CODE_CHARS))
         .replace("__NOTICE__", "" if has_api_key else NOTICE)
     )
 

@@ -15,6 +15,8 @@ def test_render_page_fills_placeholders():
     assert "__VERSION__" not in page
     assert "__NOTICE__" not in page
     assert "__TOKEN__" not in page
+    assert "__LIMIT__" not in page
+    assert "120000" in page
     assert "openai/gpt-oss-120b" in page
     assert __version__ in page
     assert "tok_123" in page
