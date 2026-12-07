@@ -6,7 +6,16 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .git_utils import GitError, get_diff, get_working_diff
+from .git_utils import GitError, get_diff, get_repo_root, get_working_diff
+from .impact import analyze_diff, estimate_tokens, impact_context
+from .modes import (
+    MODES,
+    build_context,
+    comparison_payload,
+    format_comparison,
+    full_codebase_context,
+    run_comparison,
+)
 from .reviewer import ReviewError, ReviewResult, review_code
 
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
@@ -23,6 +32,30 @@ def _read_file(path: str) -> str:
         return p.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise ReviewError(f"Could not read {path}: {exc}") from exc
+
+
+def _load_diff(args: argparse.Namespace) -> tuple[str, str]:
+    """Return the diff to analyse and a label for where it came from."""
+    diff_file = getattr(args, "diff_file", None)
+    if diff_file:
+        try:
+            return Path(diff_file).read_text(encoding="utf-8", errors="replace"), str(diff_file)
+        except OSError as exc:
+            raise ReviewError(f"Could not read {diff_file}: {exc}") from exc
+
+    path = getattr(args, "path", None)
+    if getattr(args, "base", None):
+        result = get_diff(base=args.base, path=path)
+        return result.diff, f"{args.base}...HEAD"
+    if getattr(args, "staged", False):
+        result = get_diff(staged=True, path=path)
+        return result.diff, "staged"
+    result = get_working_diff(path=path)
+    return result.diff, result.source
+
+
+def _analysis_root(args: argparse.Namespace) -> str:
+    return getattr(args, "root", None) or get_repo_root() or str(Path.cwd())
 
 
 def _format_text(result: ReviewResult, target: str) -> str:
@@ -120,6 +153,14 @@ def cmd_diff(args: argparse.Namespace) -> int:
         print("No changes found to review.")
         return 0
 
+    mode = getattr(args, "mode", "smart")
+    context = None
+    impact = None
+    if mode != "diff":
+        root = _analysis_root(args)
+        impact = analyze_diff(diff_result.diff, root=root)
+        context = build_context(mode, diff=diff_result.diff, root=root, impact=impact)
+
     # For diff reviews, also include current file contents for changed files when a single path is given.
     code = ""
     filename = args.path or f"git diff ({diff_result.source})"
@@ -133,13 +174,136 @@ def cmd_diff(args: argparse.Namespace) -> int:
         filename=filename,
         code=code,
         diff=diff_result.diff,
+        context=context,
         api_key=args.api_key,
         base_url=args.base_url,
         model=args.model,
         timeout=args.timeout,
     )
     _print_result(result, filename, args.format)
+    if mode == "smart" and impact is not None and impact.callers and result.findings:
+        print(
+            f"\nImpact context: {len(impact.changed)} changed function(s), "
+            f"{len(impact.callers)} caller(s) from {len(impact.files)} file(s).",
+            file=sys.stderr,
+        )
     return 1 if result.verdict == "request_changes" else 0
+
+
+def _format_impact(impact, *, context_tokens: int, full_tokens: int) -> str:
+    lines = ["IMPACT ANALYSIS", "=" * 72]
+    if impact.changed:
+        lines.append(f"Changed functions ({len(impact.changed)}):")
+        for function in impact.changed:
+            lines.append(f"  {function.name:<32} {function.path}:{function.start}-{function.end}")
+    else:
+        lines.append("No changed Python functions found in this diff.")
+
+    lines.append("")
+    if impact.callers:
+        lines.append(f"Impacted callers ({len(impact.callers)}):")
+        for caller in impact.callers:
+            lines.append(f"  {caller.path}:{caller.line:<5} {caller.function} -> {caller.target}")
+    else:
+        lines.append("No callers of the changed functions found in the project.")
+
+    lines.append("")
+    lines.append(f"Files pulled into context: {', '.join(impact.files) or 'none'}")
+    lines.append(f"Smart context: ~{context_tokens:,} tokens")
+    lines.append(f"Full codebase: ~{full_tokens:,} tokens")
+    if impact.truncated:
+        lines.append("Caller list truncated at the limit.")
+    return "\n".join(lines)
+
+
+def cmd_impact(args: argparse.Namespace) -> int:
+    try:
+        diff, source = _load_diff(args)
+    except GitError as exc:
+        raise ReviewError(str(exc)) from exc
+    if not diff.strip():
+        print("No changes found to analyze.")
+        return 0
+
+    root = _analysis_root(args)
+    impact = analyze_diff(diff, root=root, depth=args.depth)
+    context = impact_context(impact)
+    context_tokens = estimate_tokens(context)
+    full_tokens = estimate_tokens(full_codebase_context(root))
+
+    if args.format == "json":
+        payload = {
+            "source": source,
+            "root": root,
+            "changed": [
+                {
+                    "path": f.path,
+                    "function": f.name,
+                    "start": f.start,
+                    "end": f.end,
+                    "location": f.location,
+                }
+                for f in impact.changed
+            ],
+            "callers": [
+                {
+                    "path": c.path,
+                    "function": c.function,
+                    "target": c.target,
+                    "call_line": c.line,
+                    "location": c.location,
+                }
+                for c in impact.callers
+            ],
+            "files": impact.files,
+            "truncated": impact.truncated,
+            "context_tokens": context_tokens,
+            "context_chars": len(context),
+            "full_codebase_tokens": full_tokens,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(_format_impact(impact, context_tokens=context_tokens, full_tokens=full_tokens))
+    return 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    try:
+        diff, source = _load_diff(args)
+    except GitError as exc:
+        raise ReviewError(str(exc)) from exc
+    if not diff.strip():
+        print("No changes found to compare.")
+        return 0
+
+    modes = [item.strip().lower() for item in args.modes.split(",") if item.strip()]
+    unknown = [mode for mode in modes if mode not in MODES]
+    if unknown:
+        raise ReviewError(f"Unknown mode(s): {', '.join(unknown)}. Choose from {', '.join(MODES)}.")
+
+    root = _analysis_root(args)
+    impact = analyze_diff(diff, root=root)
+    rows = run_comparison(
+        diff=diff,
+        root=root,
+        modes=modes,
+        filename=args.path or f"git diff ({source})",
+        api_key=args.api_key,
+        base_url=args.base_url,
+        model=args.model,
+        timeout=args.timeout,
+        impact=impact,
+    )
+
+    if args.format == "json":
+        print(json.dumps(comparison_payload(rows, model=args.model), indent=2, ensure_ascii=False))
+    else:
+        print(f"Analyzed {len(impact.changed)} changed function(s) and {len(impact.callers)} caller(s).")
+        if not impact.changed:
+            print("No changed Python functions found, so 'smart' falls back to the diff.")
+        print()
+        print(format_comparison(rows))
+    return 0
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -176,8 +340,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--staged", action="store_true", help="Review staged changes only")
     p_diff.add_argument("--base", help="Review this ref's merge-base to HEAD (e.g. origin/main); for CI pull requests")
     p_diff.add_argument("--path", help="Limit diff review to a specific file")
+    p_diff.add_argument(
+        "--mode",
+        choices=["diff", "smart", "full"],
+        default="smart",
+        help="Context strategy: diff only, smart (diff + changed functions + callers), or the whole codebase (default: smart)",
+    )
+    p_diff.add_argument("--root", help="Project root for impact analysis (default: git top level)")
     _add_common_options(p_diff)
     p_diff.set_defaults(func=cmd_diff)
+
+    p_impact = sub.add_parser("impact", help="Show changed functions and their callers without calling the API")
+    p_impact.add_argument("--staged", action="store_true", help="Analyze staged changes only")
+    p_impact.add_argument("--base", help="Analyze from this ref's merge-base to HEAD")
+    p_impact.add_argument("--path", help="Limit analysis to a specific file")
+    p_impact.add_argument("--diff-file", help="Analyze a saved diff/patch instead of running git")
+    p_impact.add_argument("--root", help="Project root to scan for callers (default: git top level)")
+    p_impact.add_argument("--depth", type=int, default=1, help="Caller hops to follow (default: 1)")
+    p_impact.add_argument("--format", choices=["text", "json"], default="text", help="Output format (default: text)")
+    p_impact.set_defaults(func=cmd_impact)
+
+    p_compare = sub.add_parser("compare", help="Compare diff-only, full-codebase and smart-context reviews")
+    p_compare.add_argument("--staged", action="store_true", help="Compare on staged changes only")
+    p_compare.add_argument("--base", help="Compare from this ref's merge-base to HEAD")
+    p_compare.add_argument("--path", help="Limit the comparison to a specific file")
+    p_compare.add_argument("--diff-file", help="Compare on a saved diff/patch instead of running git")
+    p_compare.add_argument("--root", help="Project root to scan for callers (default: git top level)")
+    p_compare.add_argument("--modes", default=",".join(MODES), help=f"Comma-separated modes (default: {','.join(MODES)})")
+    _add_common_options(p_compare)
+    p_compare.set_defaults(func=cmd_compare)
 
     p_serve = sub.add_parser("serve", help="Start a local web UI for reviews")
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")

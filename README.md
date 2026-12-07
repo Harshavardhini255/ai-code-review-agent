@@ -16,12 +16,17 @@ It checks for:
 
 ## How it works
 
-1. You point the agent at a source file or a git diff.
-2. The agent sends the code (and diff, when available) to an LLM with a code-review prompt.
-3. The model returns structured findings (severity, location, issue, evidence, suggestion).
-4. The CLI prints a readable report or JSON.
+For a diff review, the agent does more than forward the patch:
+
+1. It parses the unified diff's `@@` hunks to get the changed line ranges.
+2. It parses the touched files with Python's `ast` module and finds the functions and methods those lines belong to.
+3. It builds a call graph for the project (`ast` again, resolving direct imports) and finds the functions that call the changed ones.
+4. It sends the diff plus only those changed functions and their callers to the LLM — not the whole repository.
+5. The model returns structured findings (severity, file:line, issue, evidence, suggestion). Caller bugs are reported with the caller's own location, which is never part of the diff.
 
 The agent uses any **OpenAI-compatible Chat Completions API** (OpenAI, Azure OpenAI-compatible endpoints, local servers like Ollama/vLLM with a compatible API, etc.).
+
+`aicr review <file>` still reviews a single file. `aicr diff` uses the impact pipeline by default, `--mode diff` gives you the old diff-only behaviour, and `aicr compare` runs all three strategies side by side so the cost/benefit is measured rather than assumed.
 
 ## Sample output
 
@@ -58,11 +63,20 @@ ai-code-review-agent/
   .env.example
   src/ai_code_review_agent/
     cli.py        # CLI entry point (aicr)
+    impact.py     # diff hunks -> AST functions -> call graph -> context
+    modes.py      # diff / full / smart review modes + comparison
     reviewer.py   # LLM call + response parsing
     prompts.py    # Review prompt
     git_utils.py  # Git diff helpers
     webui.py      # Local web UI (aicr serve)
+  examples/
+    impact_case/  # demo service where the bug is in a caller
+  evals/
+    cases.py
+    run_eval.py
   tests/
+    test_impact.py
+    test_modes.py
     test_reviewer.py
     test_webui.py
 ```
@@ -84,7 +98,7 @@ pip install aicr-review
 pip install "git+https://github.com/Harshavardhini255/ai-code-review-agent.git"
 
 # or download the wheel from the latest release
-pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_review-0.5.0-py3-none-any.whl
+pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_review-0.6.0-py3-none-any.whl
 ```
 
 Docker (no Python needed):
@@ -153,7 +167,55 @@ aicr diff --staged
 
 # limit to one file
 aicr diff --path src\app.py
+
+# the three context strategies
+aicr diff                          # smart (default): diff + changed functions + callers
+aicr diff --mode diff              # diff only
+aicr diff --mode full              # entire project source
 ```
+
+### Impact-aware reviews
+
+A diff cannot show that a caller now passes the wrong thing. `aicr impact` shows what the changed lines touch without spending an API call:
+
+```powershell
+aicr impact --base origin/main
+aicr impact --diff-file examples\impact_case\change.diff --root examples\impact_case
+```
+
+```
+IMPACT ANALYSIS
+========================================================================
+Changed functions (1):
+  display_name                     service.py:1-5
+
+Impacted callers (1):
+  caller.py:5     greet -> display_name
+
+Files pulled into context: service.py, caller.py
+Smart context: ~142 tokens
+Full codebase: ~688 tokens
+```
+
+`examples/impact_case/` is a small service with one planted contract break: `display_name` starts returning `None`, and `caller.py` concatenates the result without checking. `aicr compare` runs the same patch through all three strategies:
+
+```powershell
+aicr compare --diff-file examples\impact_case\change.diff --root examples\impact_case
+```
+
+```
+Analyzed 1 changed function(s) and 1 caller(s).
+
+mode   findings  high caller bug prompt tokens  seconds   context
+-----------------------------------------------------------------
+diff          1     0         no           757     2.33         0
+full          1     1        yes          1462     2.94      2750
+smart         1     1        yes           911     1.59       570
+
+caller bug = a finding is located in a caller file, which is never part of the diff.
+```
+
+That is one real run against a Groq-hosted `openai/gpt-oss-120b`; the model is not deterministic, so treat the numbers as a single measurement, not a constant. The useful signal is the shape: `full` and `smart` both reach the caller, `diff` does not, and `smart` buys the caller context for fewer tokens than sending the codebase. `--format json` returns the same table for scripts.
 
 ### Output formats
 
@@ -281,5 +343,8 @@ Two notes from using it:
 
 - Review quality depends on the model you configure.
 - The agent reviews the code you provide; it does not execute it.
+- The call graph is static. Calls through variables, `getattr`, dynamic dispatch, and monkeypatching are not resolved, so a caller can be missed. Tests are not scanned as callers to keep the context focused.
+- Long caller lists are capped (40) and the context is budgeted, so a very large blast radius is a subset, not a dump.
+- Full-codebase mode stops at roughly 180k characters of source; check the token count before using it on a large repository.
 - For large files/diffs, consider reviewing specific files to stay within model context limits.
 - Treat API keys as secrets; do not commit `.env`.

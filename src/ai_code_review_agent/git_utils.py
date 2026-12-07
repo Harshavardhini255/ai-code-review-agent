@@ -41,6 +41,15 @@ def is_git_repo(cwd: str | None = None) -> bool:
         return False
 
 
+def get_repo_root(cwd: str | None = None) -> str | None:
+    """Absolute path of the repository's top-level directory, or None."""
+    try:
+        out = _run_git(["rev-parse", "--show-toplevel"], cwd=cwd)
+    except GitError:
+        return None
+    return out.strip() or None
+
+
 def get_diff(
     *,
     staged: bool = False,
