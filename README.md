@@ -61,8 +61,10 @@ ai-code-review-agent/
     reviewer.py   # LLM call + response parsing
     prompts.py    # Review prompt
     git_utils.py  # Git diff helpers
+    webui.py      # Local web UI (aicr serve)
   tests/
     test_reviewer.py
+    test_webui.py
 ```
 
 ## Requirements
@@ -82,7 +84,7 @@ pip install aicr-review
 pip install "git+https://github.com/Harshavardhini255/ai-code-review-agent.git"
 
 # or download the wheel from the latest release
-pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_review-0.1.4-py3-none-any.whl
+pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_review-0.2.0-py3-none-any.whl
 ```
 
 Docker (no Python needed):
@@ -168,6 +170,31 @@ aicr review src\app.py --format json
 ```powershell
 aicr review src\app.py --model gpt-4o --base-url https://api.openai.com/v1
 aicr review src\app.py --api-key YOUR_KEY
+```
+
+### Web UI
+
+Prefer clicking to typing? The same review pipeline also runs behind a small local page:
+
+```powershell
+aicr serve --open
+```
+
+That prints `http://localhost:8765/` and opens it. Paste code, press **Review** (or Ctrl+Enter), and findings appear beside it. Nothing is uploaded anywhere except the model call you already configured, and the server listens on `127.0.0.1` only.
+
+Useful flags:
+
+```powershell
+aicr serve --port 9000        # different port
+aicr serve --host 0.0.0.0     # expose on the network - see the warning
+aicr serve --model openai/gpt-oss-120b
+```
+
+From Docker:
+
+```powershell
+docker run --rm -p 8765:8765 -e AICR_API_KEY=your_key `
+  ghcr.io/harshavardhini255/ai-code-review-agent serve --host 0.0.0.0
 ```
 
 ## Example output

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aicr-review"
-version = "0.1.4"
+version = "0.2.0"
 description = "AI code review CLI: finds bugs, missing checks, and risky changes in files and git diffs."
 readme = "README.md"
 requires-python = ">=3.10"
