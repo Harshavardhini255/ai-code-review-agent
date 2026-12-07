@@ -160,26 +160,9 @@ def suggested_delay(detail: str, attempt: int, retry_after: str | None = None) -
     return float(min(2**attempt, 16))
 
 
-def call_llm_response(
-    *,
-    system: str,
-    user: str,
-    api_key: str,
-    base_url: str,
-    model: str,
-    timeout: int = 60,
-) -> LLMResponse:
-    """Call the chat completions endpoint and keep the token usage report."""
+def _post_chat(payload: dict[str, Any], *, api_key: str, base_url: str, timeout: int) -> dict[str, Any]:
+    """POST a chat completions payload and return the parsed response."""
     endpoint = f"{base_url}/chat/completions"
-    payload = {
-        "model": model,
-        "temperature": 0.1,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        "response_format": {"type": "json_object"},
-    }
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         endpoint,
@@ -219,6 +202,31 @@ def call_llm_response(
         parsed = json.loads(body)
     except json.JSONDecodeError as exc:
         raise ReviewError(f"API returned non-JSON response: {body[:300]}") from exc
+    if not isinstance(parsed, dict):
+        raise ReviewError(f"Unexpected API response shape: {json.dumps(parsed)[:500]}")
+    return parsed
+
+
+def call_llm_response(
+    *,
+    system: str,
+    user: str,
+    api_key: str,
+    base_url: str,
+    model: str,
+    timeout: int = 60,
+) -> LLMResponse:
+    """Call the chat completions endpoint and keep the token usage report."""
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    parsed = _post_chat(payload, api_key=api_key, base_url=base_url, timeout=timeout)
 
     try:
         content = parsed["choices"][0]["message"]["content"]
@@ -245,6 +253,60 @@ def call_llm_response(
         total_tokens=total_tokens,
         estimated=estimated,
     )
+
+
+def call_llm_message(
+    *,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    api_key: str,
+    base_url: str,
+    model: str,
+    timeout: int = 60,
+    temperature: float = 0.1,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Call chat completions with an explicit message list, optionally with tools.
+
+    Returns the assistant message (which may contain ``tool_calls``) and a
+    normalized usage report. Adapters that keep their own conversation state,
+    such as the tool-calling agent loop, use this instead of
+    :func:`call_llm_response`.
+    """
+    payload: dict[str, Any] = {
+        "model": model,
+        "temperature": temperature,
+        "messages": messages,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    parsed = _post_chat(payload, api_key=api_key, base_url=base_url, timeout=timeout)
+
+    try:
+        message = parsed["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ReviewError(f"Unexpected API response shape: {json.dumps(parsed)[:500]}") from exc
+    if not isinstance(message, dict):
+        raise ReviewError(f"Unexpected assistant message: {json.dumps(message)[:500]}")
+
+    usage = parsed.get("usage") if isinstance(parsed, dict) else None
+    if isinstance(usage, dict) and usage.get("prompt_tokens") is not None:
+        normalized = {
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(usage.get("completion_tokens") or 0),
+            "total_tokens": int(usage.get("total_tokens") or 0),
+            "estimated": False,
+        }
+    else:
+        prompt_tokens = estimate_tokens(json.dumps(messages))
+        completion_tokens = estimate_tokens(json.dumps(message))
+        normalized = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "estimated": True,
+        }
+    return message, normalized
 
 
 def call_llm(*, system: str, user: str, api_key: str, base_url: str, model: str, timeout: int = 60) -> str:

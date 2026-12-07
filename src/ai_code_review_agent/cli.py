@@ -334,6 +334,62 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from .mcp_server import main as mcp_main
+
+    try:
+        return mcp_main(["--transport", args.transport])
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            return exc.code
+        raise ReviewError(str(exc.code)) from exc
+
+
+def cmd_agent(args: argparse.Namespace) -> int:
+    from .tool_agent import run_tool_agent
+
+    try:
+        payload = run_tool_agent(
+            args.prompt,
+            root=args.root,
+            max_steps=args.max_steps,
+            api_key=args.api_key,
+            base_url=args.base_url,
+            model=args.model,
+            timeout=args.timeout,
+        )
+    except ValueError as exc:
+        raise ReviewError(str(exc)) from exc
+
+    if args.format == "json":
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        for step in payload["steps"]:
+            mark = "ok" if step["ok"] else "error"
+            print(f"[tool] {step['tool']}: {mark}", file=sys.stderr)
+        print(payload["answer"])
+    return 0
+
+
+def cmd_adk(args: argparse.Namespace) -> int:
+    from .agent import run_once
+
+    try:
+        print(run_once(args.prompt, model=args.agent_model))
+    except RuntimeError as exc:
+        raise ReviewError(str(exc)) from exc
+    except Exception as exc:
+        raise ReviewError(f"ADK agent failed: {exc}") from exc
+    return 0
+
+
+def cmd_tools(args: argparse.Namespace) -> int:
+    from .toolbox import tool_schemas
+
+    print(json.dumps(tool_schemas(), indent=2, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aicr",
@@ -392,6 +448,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--api-key", help="API key (default: AICR_API_KEY or OPENAI_API_KEY)")
     p_serve.add_argument("--timeout", type=int, default=60, help="API timeout in seconds (default: 60)")
     p_serve.set_defaults(func=cmd_serve)
+
+    p_mcp = sub.add_parser("mcp", help="Run the Model Context Protocol server (stdio by default)")
+    p_mcp.add_argument(
+        "--transport",
+        choices=["stdio", "sse", "streamable-http"],
+        default="stdio",
+        help="MCP transport (default: stdio)",
+    )
+    p_mcp.set_defaults(func=cmd_mcp)
+
+    p_agent = sub.add_parser("agent", help="Run the tool-calling review agent once")
+    p_agent.add_argument("prompt", help="What the agent should review or explain")
+    p_agent.add_argument("--root", default=".", help="Project root for the tools (default: .)")
+    p_agent.add_argument("--max-steps", type=int, default=6, help="Tool-calling steps before stopping (default: 6)")
+    p_agent.add_argument("--model", help="Model name (default: AICR_MODEL or gpt-4o-mini)")
+    p_agent.add_argument("--base-url", help="API base URL (default: AICR_BASE_URL or OpenAI)")
+    p_agent.add_argument("--api-key", help="API key (default: AICR_API_KEY or OPENAI_API_KEY)")
+    p_agent.add_argument("--timeout", type=int, default=60, help="API timeout in seconds (default: 60)")
+    p_agent.add_argument("--format", choices=["text", "json"], default="text", help="Output format (default: text)")
+    p_agent.set_defaults(func=cmd_agent)
+
+    p_adk = sub.add_parser("adk", help="Run the Google ADK review agent once (needs the adk extra)")
+    p_adk.add_argument("prompt", help="What the agent should review or explain")
+    p_adk.add_argument("--agent-model", help="ADK/LiteLLM model (default: AICR_ADK_MODEL or the aicr config)")
+    p_adk.set_defaults(func=cmd_adk)
+
+    p_tools = sub.add_parser("tools", help="Print the agent toolbox schemas as JSON")
+    p_tools.set_defaults(func=cmd_tools)
 
     return parser
 

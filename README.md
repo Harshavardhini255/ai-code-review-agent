@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 
-An AI-powered CLI that automatically reviews code and reports potential problems.
+An AI-powered CLI and agent toolkit that automatically reviews code and reports potential problems, including broken callers outside the diff.
 
 It checks for:
 - Coding mistakes and bugs
@@ -27,6 +27,75 @@ For a diff review, the agent does more than forward the patch:
 The agent uses any **OpenAI-compatible Chat Completions API** (OpenAI, Azure OpenAI-compatible endpoints, local servers like Ollama/vLLM with a compatible API, etc.).
 
 `aicr review <file>` still reviews a single file. `aicr diff` uses the impact pipeline by default, `--mode diff` gives you the old diff-only behaviour, and `aicr compare` runs all three strategies side by side so the cost/benefit is measured rather than assumed.
+
+## Agents, MCP and Google ADK
+
+The pipeline is also exposed as a small **toolbox**, so an agent can decide when to load a diff, inspect its blast radius, and review it instead of receiving one hard-coded prompt. The CLI, web UI, MCP server and ADK agent all call the same functions in `toolbox.py`.
+
+| Tool | What it does |
+|---|---|
+| `load_diff` | Load a `.diff`/`.patch` file or the project's git changes |
+| `analyze_impact` | AST + call graph: changed functions, callers, token sizes |
+| `read_file` | Read a file or line range, bounded to the project root |
+| `review_diff` | Structured review with `diff`, `full` or `smart` context |
+| `compare_modes` | Run all three strategies and compare findings, tokens, seconds |
+
+### Model Context Protocol server
+
+```powershell
+pip install -e ".[mcp]"
+python -m ai_code_review_agent.mcp_server   # stdio, for desktop clients
+aicr mcp --transport streamable-http        # HTTP transport
+```
+
+A desktop client config looks like this (adjust the path and key):
+
+```json
+{
+  "mcpServers": {
+    "aicr": {
+      "command": "python",
+      "args": ["-m", "ai_code_review_agent.mcp_server"],
+      "env": {
+        "PYTHONPATH": "C:\\Users\\Dell\\ai-code-review-agent\\src",
+        "AICR_API_KEY": "your-key",
+        "AICR_BASE_URL": "https://api.groq.com/openai/v1",
+        "AICR_MODEL": "openai/gpt-oss-120b"
+      }
+    }
+  }
+}
+```
+
+The server exposes the five tools above; the docstrings and type hints in `toolbox.py` become the MCP schemas.
+
+### Google ADK agent
+
+```powershell
+pip install -e ".[adk]"
+adk run src/ai_code_review_agent/agent.py     # ADK's own runner
+adk web src/ai_code_review_agent              # ADK web UI
+aicr adk "Review the current diff"            # one-shot from this CLI
+```
+
+`agent.py` builds an `LlmAgent` with the five toolbox functions as ADK `FunctionTool`s. Gemini models use `GOOGLE_API_KEY`; other providers go through ADK's LiteLLM adapter, for example `AICR_ADK_MODEL=groq/openai/gpt-oss-120b`.
+
+### Tool-calling agent (no extra SDK)
+
+```powershell
+aicr agent "Load examples/impact_case/change.diff, analyze its impact, and explain which caller breaks" --root .
+aicr agent "Review the current git diff" --root . --format json
+```
+
+This runs a provider-native tool-calling loop over any OpenAI-compatible endpoint: the model chooses a tool, the loop returns its JSON result, and the model continues until it has an answer. `--max-steps` bounds the loop (default 6). It uses the same `AICR_*` configuration as the CLI and needs no optional package.
+
+Inspect the schemas the agents see:
+
+```powershell
+aicr tools
+```
+
+> If a host blocks LiteLLM's native DLL, `aicr adk` prints a clear error; use `aicr agent`, or point ADK at Gemini with `GOOGLE_API_KEY`.
 
 ## Sample output
 
@@ -69,6 +138,10 @@ ai-code-review-agent/
     prompts.py    # Review prompt
     git_utils.py  # Git diff helpers
     webui.py      # Local web UI (aicr serve)
+    toolbox.py    # shared agent tools (load, impact, review, compare)
+    mcp_server.py # Model Context Protocol server
+    agent.py      # Google ADK LlmAgent
+    tool_agent.py # provider-native tool-calling agent loop
   examples/
     impact_case/  # demo service where the bug is in a caller
   evals/
@@ -245,7 +318,14 @@ aicr serve --open
 
 That prints `http://localhost:8765/` and opens it. Paste code, press **Review** (or Ctrl+Enter), and findings appear beside it. Nothing is uploaded anywhere except the model call you already configured, and the server listens on `127.0.0.1` only.
 
-The left pane has two modes: **file** for pasting source, **diff** for a `git diff` patch (same prompt path as the `aicr diff` command). You can also drag a file onto the pane or use **open**; `.diff`/`.patch` files switch to diff mode on their own. The draft survives a refresh, and **clear** wipes it. While a review runs, the status line counts the elapsed seconds.
+The left pane has two modes: **file** for pasting source, **diff** for a `git diff` patch. You can also drag a file onto the pane or use **open**; `.diff`/`.patch` files switch to diff mode on their own. The draft survives a refresh, and **clear** wipes it. While a review runs, the status line counts the elapsed seconds.
+
+In diff mode two extra actions appear next to **Review**:
+
+- **impact** runs the same diff → AST → call graph pipeline as `aicr impact` and lists the changed functions, their callers (with the caller's code), and the estimated patch / smart / full token sizes. It does not spend an API call.
+- **compare 3 modes** reviews the same patch with diff-only, full-codebase and smart context, then shows the table: findings, high severity, whether the caller bug was caught, prompt tokens, and seconds.
+
+Both use an optional **project root**. Leave it empty to use the directory where you started the server, or paste the repository path the diff belongs to.
 
 On the right, findings can be filtered by severity, **copy as markdown** puts the whole report on your clipboard formatted for a PR comment, and clicking a location copies it.
 

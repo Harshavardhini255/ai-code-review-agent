@@ -1,10 +1,16 @@
+from pathlib import Path
+
 from ai_code_review_agent import __version__
+from ai_code_review_agent.impact import analyze_diff
 from ai_code_review_agent.reviewer import ReviewResult
 from ai_code_review_agent.webui import (
     MAX_CODE_CHARS,
+    build_impact_payload,
     build_report,
     render_page,
     request_is_local,
+    validate_compare_payload,
+    validate_impact_payload,
     validate_payload,
 )
 
@@ -22,6 +28,9 @@ def test_render_page_fills_placeholders():
     assert "tok_123" in page
     assert 'id="filters"' in page
     assert 'id="copy"' in page
+    assert 'id="run-impact"' in page
+    assert 'id="run-compare"' in page
+    assert 'id="root"' in page
     assert "No API key configured" not in page
 
 
@@ -106,3 +115,62 @@ def test_validate_payload_rejects_non_object():
         assert "JSON object" in str(exc)
     else:
         raise AssertionError("expected ValueError for a non-object body")
+
+
+def test_validate_impact_payload_requires_a_diff():
+    for body in ({}, {"diff": "   "}, {"diff": 5}):
+        try:
+            validate_impact_payload(body, ".")
+        except ValueError as exc:
+            assert "Paste a diff" in str(exc) or "must be a string" in str(exc)
+        else:
+            raise AssertionError(f"expected ValueError for {body!r}")
+
+
+def test_validate_impact_payload_rejects_missing_root():
+    missing = str(Path.cwd() / "definitely-not-a-real-root-404")
+    try:
+        validate_impact_payload({"diff": "x"}, missing)
+    except ValueError as exc:
+        assert "Project root not found" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for a missing project root")
+
+
+def test_validate_compare_payload_rejects_unknown_mode():
+    try:
+        validate_compare_payload({"diff": "x", "modes": "diff,bogus"}, ".")
+    except ValueError as exc:
+        assert "Unknown mode" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for an unknown mode")
+
+
+def test_build_impact_payload_lists_the_caller(tmp_path):
+    (tmp_path / "service.py").write_text(
+        "def display_name(user):\n    return user['name']\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "caller.py").write_text(
+        "from service import display_name\n\n\ndef greet(user):\n    return 'Hello, ' + display_name(user)\n",
+        encoding="utf-8",
+    )
+    diff = (
+        "diff --git a/service.py b/service.py\n"
+        "--- a/service.py\n"
+        "+++ b/service.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def display_name(user):\n"
+        "-    return user['name']\n"
+        "+    return user.get('name')\n"
+    )
+    impact = analyze_diff(diff, root=tmp_path)
+    payload = build_impact_payload(impact, diff=diff, root=str(tmp_path))
+
+    assert payload["ok"] is True
+    assert any(function["function"] == "display_name" for function in payload["changed"])
+    assert any(caller["path"] == "caller.py" and caller["function"] == "greet" for caller in payload["callers"])
+    assert any(caller["source"].startswith("def greet") for caller in payload["callers"])
+    assert payload["smart_prompt_tokens"] > payload["diff_tokens"]
+    assert payload["full_prompt_tokens"] > payload["diff_tokens"]
+    assert payload["context_chars"] > 0

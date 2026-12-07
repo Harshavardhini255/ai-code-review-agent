@@ -5,13 +5,26 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aicr-review"
 version = "0.6.0"
-description = "AI code review CLI: finds bugs, missing checks, and risky changes in files and git diffs."
+description = "AI code review agent: smart-context diffs, call-graph impact analysis, MCP server and Google ADK tools."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = []
-keywords = ["code-review", "ai", "llm", "cli", "static-analysis", "developer-tools"]
+keywords = [
+    "code-review",
+    "ai",
+    "llm",
+    "cli",
+    "static-analysis",
+    "developer-tools",
+    "ai-agents",
+    "agentic-workflows",
+    "tool-calling",
+    "model-context-protocol",
+    "mcp",
+    "google-adk",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -32,6 +45,9 @@ aicr = "ai_code_review_agent.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest"]
+mcp = ["mcp>=2.0"]
+adk = ["google-adk>=2.0", "litellm>=1.60"]
+agents = ["mcp>=2.0", "google-adk>=2.0", "litellm>=1.60"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
