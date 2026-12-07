@@ -13,18 +13,19 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
-from .git_utils import GitError, get_diff, get_working_diff
+from .git_utils import GitError, get_diff, get_head_state, get_working_diff
 from .impact import Impact, analyze_diff, estimate_tokens, impact_context
 from .modes import (
     MODES,
-    build_context,
     comparison_payload,
     full_codebase_context,
+    review_mode,
     run_comparison,
 )
-from .reviewer import review_code
 
 MAX_CALLER_SOURCES = 12
+MAX_INLINE_DIFF_TOKENS = 6_000
+MAX_DIFF_PREVIEW_CHARS = 3_000
 
 
 def _resolve_root(root: str | None) -> str:
@@ -38,15 +39,13 @@ def _resolve_root(root: str | None) -> str:
     return str(resolved)
 
 
-def _require_diff(diff: str) -> str:
-    if not isinstance(diff, str):
-        raise ValueError("`diff` must be a string.")
-    if not diff.strip():
-        raise ValueError("Paste a diff to analyze.")
-    return diff
-
-
-def build_impact_payload(impact: Impact, *, diff: str, root: str) -> dict[str, Any]:
+def build_impact_payload(
+    impact: Impact,
+    *,
+    diff: str,
+    root: str,
+    include_sources: bool = True,
+) -> dict[str, Any]:
     """JSON shape for impact analysis: changed functions, callers, token sizes."""
     context = impact_context(impact)
     diff_tokens = estimate_tokens(diff)
@@ -63,7 +62,7 @@ def build_impact_payload(impact: Impact, *, diff: str, root: str) -> dict[str, A
                 "location": caller.location,
                 # The first few bodies are what a UI renders; listing all is
                 # enough for the rest without shipping a second copy of the repo.
-                "source": caller.source if index < MAX_CALLER_SOURCES else "",
+                "source": caller.source if include_sources and index < MAX_CALLER_SOURCES else "",
             }
         )
     return {
@@ -99,18 +98,14 @@ def build_compare_payload(impact: Impact, rows: list[Any], *, model: str | None 
     return payload
 
 
-def load_diff(path: str = "", root: str = ".", staged: bool = False, base: str = "") -> dict[str, Any]:
-    """Load a unified diff from a file or from git, ready for the review tools.
-
-    Call this first when the user names a `.diff`/`.patch` file or asks about
-    "the current changes". Omit `path` to read git changes in the project.
-
-    Args:
-        path: Diff or patch file, relative to the project root. Empty means read git.
-        root: Project directory to read from.
-        staged: Read staged git changes instead of unstaged ones.
-        base: Git ref to compare with, for example "origin/main".
-    """
+def _read_diff_source(
+    *,
+    path: str = "",
+    root: str = ".",
+    staged: bool = False,
+    base: str = "",
+) -> tuple[str, str, str]:
+    """Return (diff text, source label, resolved project root)."""
     project = _resolve_root(root)
     if path:
         target = Path(path)
@@ -120,22 +115,97 @@ def load_diff(path: str = "", root: str = ".", staged: bool = False, base: str =
             text = target.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             raise ValueError(f"Could not read diff file: {exc}") from exc
-        source = str(target)
-    else:
-        try:
-            if base:
-                result = get_diff(base=base, cwd=project)
-            elif staged:
-                result = get_diff(staged=True, cwd=project)
-            else:
-                result = get_working_diff(cwd=project)
-        except GitError as exc:
-            raise ValueError(str(exc)) from exc
-        text = result.diff
-        source = result.source
+        return text, str(target), project
+
+    try:
+        if base:
+            result = get_diff(base=base, cwd=project)
+        elif staged:
+            result = get_diff(staged=True, cwd=project)
+        else:
+            result = get_working_diff(cwd=project)
+    except GitError as exc:
+        raise ValueError(str(exc)) from exc
+    return result.diff, result.source, project
+
+
+def _resolve_diff_text(
+    diff: str,
+    *,
+    root: str,
+    base: str = "",
+    diff_file: str = "",
+    staged: bool = False,
+) -> tuple[str, str]:
+    """Use an inline diff, a diff file, or git, in that order."""
+    if diff and diff.strip():
+        return diff, "inline"
+    text, source, _ = _read_diff_source(path=diff_file, root=root, staged=staged, base=base)
+    if not text.strip():
+        raise ValueError("No changes found. Pass a diff, base='HEAD~1', or staged=True.")
+    return text, source
+
+
+def load_diff(path: str = "", root: str = ".", staged: bool = False, base: str = "") -> dict[str, Any]:
+    """Load a unified diff from a file or from git, ready for the review tools.
+
+    Call this first when the user names a `.diff`/`.patch` file or asks about
+    "the current changes". Omit `path` to read git changes in the project.
+    If the diff is small it is returned inline. A large diff comes back as a
+    preview with `too_large: true`: pass `base` or `diff_file` to the review
+    tools instead of copying the patch through the conversation.
+
+    Args:
+        path: Diff or patch file, relative to the project root. Empty means read git.
+        root: Project directory to read from.
+        staged: Read staged git changes instead of unstaged ones.
+        base: Git ref to compare with, for example "origin/main".
+    """
+    text, source, project = _read_diff_source(path=path, root=root, staged=staged, base=base)
+    from_file = bool(path)
 
     if not text.strip():
-        return {"ok": True, "diff": "", "source": source, "empty": True, "message": "No changes found."}
+        if from_file:
+            message = "The diff file is empty."
+            hint = "Check the file, or call load_diff with base='HEAD~1' to read a commit."
+        elif base:
+            message = f"No changes between HEAD and {base}."
+            hint = "The ref may already be merged, or it may point at the same commit."
+        else:
+            message = "No uncommitted or staged changes."
+            hint = (
+                "Pass base='HEAD~1' to review the last commit, or base='origin/main' "
+                "for the whole branch."
+            )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "diff": "",
+            "source": source,
+            "empty": True,
+            "message": message,
+            "hint": hint,
+        }
+        state = get_head_state(project)
+        if state:
+            payload["head"] = state
+        return payload
+
+    tokens = estimate_tokens(text)
+    if tokens > MAX_INLINE_DIFF_TOKENS:
+        return {
+            "ok": True,
+            "source": source,
+            "empty": False,
+            "too_large": True,
+            "tokens": tokens,
+            "lines": len(text.splitlines()),
+            "preview": text[:MAX_DIFF_PREVIEW_CHARS],
+            "message": (
+                f"This diff is ~{tokens} tokens, too large to pass through the conversation. "
+                "Do not paste it. Call analyze_impact, review_diff or compare_modes with "
+                "base='<ref>' or diff_file='<path>'; they load and chunk it server-side."
+            ),
+        }
     return {
         "ok": True,
         "diff": text,
@@ -143,6 +213,7 @@ def load_diff(path: str = "", root: str = ".", staged: bool = False, base: str =
         "empty": False,
         "lines": len(text.splitlines()),
         "chars": len(text),
+        "tokens": tokens,
     }
 
 
@@ -190,44 +261,84 @@ def read_file(path: str, root: str = ".", start: int = 0, end: int = 0) -> dict[
     }
 
 
-def analyze_impact(diff: str, root: str = ".") -> dict[str, Any]:
+def analyze_impact(
+    diff: str = "",
+    root: str = ".",
+    base: str = "",
+    diff_file: str = "",
+    staged: bool = False,
+    include_sources: bool = False,
+) -> dict[str, Any]:
     """Find the functions a unified diff changes and every project function that calls them.
 
     Use this before reviewing a patch to see the blast radius: the changed
     functions, the callers that may now break, and the token cost of sending
-    that context to a model.
+    that context to a model. Omit `diff` to have the server read git changes
+    (`base`/`staged`) or a saved patch (`diff_file`), which keeps huge diffs
+    out of the conversation.
 
     Args:
-        diff: A unified diff, for example the output of `git diff`.
+        diff: A unified diff, for example the output of `git diff`. Optional.
         root: Project directory used to resolve imports and scan for callers.
+        base: Git ref to compare with, for example "origin/main".
+        diff_file: Path to a .diff/.patch file, relative to the project root.
+        staged: Read staged git changes instead of unstaged ones.
+        include_sources: Include caller bodies. Off by default so agent context
+            stays small; `review_diff` includes the bodies internally.
     """
-    base = _resolve_root(root)
-    impact = analyze_diff(_require_diff(diff), root=base)
-    return build_impact_payload(impact, diff=diff, root=base)
+    project = _resolve_root(root)
+    text, source = _resolve_diff_text(
+        diff, root=project, base=base, diff_file=diff_file, staged=staged
+    )
+    impact = analyze_diff(text, root=project)
+    payload = build_impact_payload(
+        impact, diff=text, root=project, include_sources=include_sources
+    )
+    payload["source"] = source
+    return payload
 
 
-def review_diff(diff: str, root: str = ".", mode: str = "smart") -> dict[str, Any]:
+def review_diff(
+    diff: str = "",
+    root: str = ".",
+    mode: str = "smart",
+    base: str = "",
+    diff_file: str = "",
+    staged: bool = False,
+) -> dict[str, Any]:
     """Review a unified diff and return structured findings with file and line numbers.
 
     `mode` chooses the context sent to the model: "diff" sends the patch only,
     "full" sends the whole project, and "smart" sends the patch plus the
-    changed functions and their callers found with AST and a call graph.
+    changed functions and their callers found with AST and a call graph. Large
+    diffs are split into chunks that fit the model limit.
 
     Args:
-        diff: A unified diff to review.
+        diff: A unified diff to review. Optional; omit to read git or a file.
         root: Project directory used for smart-context impact analysis.
         mode: One of "diff", "full", or "smart".
+        base: Git ref to compare with, e.g. "HEAD~1" or "origin/main".
+        diff_file: Path to a .diff/.patch file, relative to the project root.
+        staged: Review staged git changes.
     """
     if mode not in MODES:
         raise ValueError(f"Unknown mode: {mode!r}. Choose one of {', '.join(MODES)}.")
-    base = _resolve_root(root)
-    text = _require_diff(diff)
-    impact = analyze_diff(text, root=base)
-    context = build_context(mode, diff=text, root=base, impact=impact)
-    result = review_code(filename="changes.diff", diff=text, context=context)
+    project = _resolve_root(root)
+    text, source = _resolve_diff_text(
+        diff, root=project, base=base, diff_file=diff_file, staged=staged
+    )
+    impact = analyze_diff(text, root=project)
+    result = review_mode(
+        mode=mode,
+        diff=text,
+        root=project,
+        filename="changes.diff",
+        impact=impact,
+    )
     return {
         "ok": True,
         "mode": mode,
+        "source": source,
         "verdict": result.verdict,
         "summary": result.summary,
         "findings": [
@@ -242,40 +353,56 @@ def review_diff(diff: str, root: str = ".", mode: str = "smart") -> dict[str, An
             for finding in result.findings
         ],
         "usage": result.usage,
+        "chunks": result.chunks,
+        "truncated": result.truncated,
         "changed_functions": [function.location for function in impact.changed],
         "callers": [caller.location for caller in impact.callers],
     }
 
 
-def compare_modes(diff: str, root: str = ".", modes: str = "diff,full,smart") -> dict[str, Any]:
+def compare_modes(
+    diff: str = "",
+    root: str = ".",
+    modes: str = "diff,full,smart",
+    base: str = "",
+    diff_file: str = "",
+    staged: bool = False,
+) -> dict[str, Any]:
     """Review the same diff with three context strategies and compare findings, tokens and time.
 
     This is the evidence half of the agent: it shows that a diff-only review
     misses a broken caller, that full-codebase review finds it, and what the
-    smart-context review costs by comparison.
+    smart-context review costs by comparison. Large diffs are chunked per mode.
 
     Args:
-        diff: A unified diff to review with every strategy.
+        diff: A unified diff to review with every strategy. Optional.
         root: Project directory used for caller analysis and full-codebase context.
         modes: Comma-separated subset of "diff", "full", "smart".
+        base: Git ref to compare with, e.g. "HEAD~1" or "origin/main".
+        diff_file: Path to a .diff/.patch file, relative to the project root.
+        staged: Compare staged git changes.
     """
-    base = _resolve_root(root)
-    text = _require_diff(diff)
+    project = _resolve_root(root)
+    text, source = _resolve_diff_text(
+        diff, root=project, base=base, diff_file=diff_file, staged=staged
+    )
     selected = [mode.strip().lower() for mode in modes.split(",") if mode.strip()]
     unknown = [mode for mode in selected if mode not in MODES]
     if unknown:
         raise ValueError(f"Unknown mode(s): {', '.join(unknown)}. Choose from {', '.join(MODES)}.")
     if not selected:
         raise ValueError("Pick at least one review mode.")
-    impact = analyze_diff(text, root=base)
+    impact = analyze_diff(text, root=project)
     rows = run_comparison(
         diff=text,
-        root=base,
+        root=project,
         modes=selected,
         filename="changes.diff",
         impact=impact,
     )
-    return build_compare_payload(impact, rows, model=os.environ.get("AICR_MODEL"))
+    payload = build_compare_payload(impact, rows, model=os.environ.get("AICR_MODEL"))
+    payload["source"] = source
+    return payload
 
 
 # --- Generic tool calling -------------------------------------------------
@@ -301,14 +428,22 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "analyze_impact",
         "function": analyze_impact,
-        "description": "Find the functions a git diff changes and the project functions that call them.",
+        "description": "Find the functions a git diff changes and the project functions that call them. Omit diff to load from base or diff_file.",
         "parameters": {
             "type": "object",
             "properties": {
-                "diff": {"type": "string", "description": "Unified diff (git diff output)."},
+                "diff": {"type": "string", "description": "Unified diff (git diff output). Optional."},
                 "root": {"type": "string", "description": "Project directory to scan.", "default": "."},
+                "base": {"type": "string", "description": "Git ref to compare with, e.g. HEAD~1 or origin/main."},
+                "diff_file": {"type": "string", "description": "Path to a .diff/.patch file, relative to root."},
+                "staged": {"type": "boolean", "description": "Read staged git changes.", "default": False},
+                "include_sources": {
+                    "type": "boolean",
+                    "description": "Include caller source bodies (can be large); off by default.",
+                    "default": False,
+                },
             },
-            "required": ["diff"],
+            "required": [],
         },
     },
     {
@@ -329,11 +464,11 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "review_diff",
         "function": review_diff,
-        "description": "Review a unified diff and return structured findings with file and line numbers.",
+        "description": "Review a unified diff and return structured findings with file and line numbers. Large diffs are chunked automatically. Omit diff to load from base or diff_file.",
         "parameters": {
             "type": "object",
             "properties": {
-                "diff": {"type": "string", "description": "Unified diff to review."},
+                "diff": {"type": "string", "description": "Unified diff to review. Optional."},
                 "root": {"type": "string", "description": "Project directory for impact analysis.", "default": "."},
                 "mode": {
                     "type": "string",
@@ -341,26 +476,32 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Context strategy: patch only, full project, or smart call-graph context.",
                     "default": "smart",
                 },
+                "base": {"type": "string", "description": "Git ref to compare with, e.g. HEAD~1 or origin/main."},
+                "diff_file": {"type": "string", "description": "Path to a .diff/.patch file, relative to root."},
+                "staged": {"type": "boolean", "description": "Review staged git changes.", "default": False},
             },
-            "required": ["diff"],
+            "required": [],
         },
     },
     {
         "name": "compare_modes",
         "function": compare_modes,
-        "description": "Review one diff with diff-only, full-codebase and smart context, then compare tokens and time.",
+        "description": "Review one diff with diff-only, full-codebase and smart context, then compare tokens and time. Omit diff to load from base or diff_file.",
         "parameters": {
             "type": "object",
             "properties": {
-                "diff": {"type": "string", "description": "Unified diff to review."},
+                "diff": {"type": "string", "description": "Unified diff to review. Optional."},
                 "root": {"type": "string", "description": "Project directory to scan.", "default": "."},
                 "modes": {
                     "type": "string",
                     "description": "Comma-separated subset of diff,full,smart.",
                     "default": "diff,full,smart",
                 },
+                "base": {"type": "string", "description": "Git ref to compare with, e.g. HEAD~1 or origin/main."},
+                "diff_file": {"type": "string", "description": "Path to a .diff/.patch file, relative to root."},
+                "staged": {"type": "boolean", "description": "Compare staged git changes.", "default": False},
             },
-            "required": ["diff"],
+            "required": [],
         },
     },
 ]

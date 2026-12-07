@@ -85,9 +85,12 @@ aicr adk "Review the current diff"            # one-shot from this CLI
 ```powershell
 aicr agent "Load examples/impact_case/change.diff, analyze its impact, and explain which caller breaks" --root .
 aicr agent "Review the current git diff" --root . --format json
+aicr agent "Review the last commit" --root . --base HEAD~1
 ```
 
 This runs a provider-native tool-calling loop over any OpenAI-compatible endpoint: the model chooses a tool, the loop returns its JSON result, and the model continues until it has an answer. `--max-steps` bounds the loop (default 6). It uses the same `AICR_*` configuration as the CLI and needs no optional package.
+
+With `--base`, the diff is loaded server-side by `analyze_impact`, `review_diff` and `compare_modes` instead of being copied through the conversation, so a large commit can still be reviewed. `load_diff` returns a clean-tree hint (`base='HEAD~1'` or `origin/main`) and marks oversized patches `too_large` with a preview rather than flooding the model context.
 
 Inspect the schemas the agents see:
 
@@ -139,6 +142,7 @@ ai-code-review-agent/
     git_utils.py  # Git diff helpers
     webui.py      # Local web UI (aicr serve)
     toolbox.py    # shared agent tools (load, impact, review, compare)
+    budget.py     # prompt budget + diff chunking for large reviews
     mcp_server.py # Model Context Protocol server
     agent.py      # Google ADK LlmAgent
     tool_agent.py # provider-native tool-calling agent loop
@@ -208,6 +212,8 @@ Environment variables (or `.env` in the working directory):
 | `AICR_API_KEY` | API key (also falls back to `OPENAI_API_KEY`) | required |
 | `AICR_BASE_URL` | OpenAI-compatible base URL | `https://api.openai.com/v1` |
 | `AICR_MODEL` | Model name | `gpt-4o-mini` |
+| `AICR_MAX_PROMPT_TOKENS` | Prompt budget per review call; large diffs are chunked or trimmed to fit | 7000 on Groq, 24000 otherwise |
+| `AICR_REASONING_EFFORT` | Reasoning budget for models that expose one (`low`, `medium`, `high`) | `low` on Groq/gpt-oss, unset otherwise |
 
 ## Usage
 
@@ -246,6 +252,8 @@ aicr diff                          # smart (default): diff + changed functions +
 aicr diff --mode diff              # diff only
 aicr diff --mode full              # entire project source
 ```
+
+Large diffs are split by file (then by hunk) into chunks that fit the prompt budget, reviewed, and merged; `usage.chunks` reports how many calls ran and `truncated` flags any trimmed context. If one chunk fails, the rest still report and `usage.errors` lists the failure. Set `AICR_MAX_PROMPT_TOKENS` to match your provider's window.
 
 ### Impact-aware reviews
 
