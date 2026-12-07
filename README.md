@@ -84,7 +84,7 @@ pip install aicr-review
 pip install "git+https://github.com/Harshavardhini255/ai-code-review-agent.git"
 
 # or download the wheel from the latest release
-pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_review-0.2.0-py3-none-any.whl
+pip install https://github.com/Harshavardhini255/ai-code-review-agent/releases/latest/download/aicr_review-0.3.0-py3-none-any.whl
 ```
 
 Docker (no Python needed):
@@ -237,6 +237,41 @@ Or with pytest, if you have it:
 python -m pip install pytest
 python -m pytest -q
 ```
+
+## Accuracy check
+
+`evals/` contains 8 small files with planted bugs and 4 files that are actually fine. The runner scores how many bugs it catches and how often it invents findings on clean code:
+
+```powershell
+python evals\run_eval.py
+```
+
+```
+ok    mutable-default      bug    mutable, default, argument
+ok    off-by-one           bug    last, excludes, range
+...
+ok    argparse-cli         clean  clean
+
+recall            8/8  100%
+clean files kept  4/4  100%
+false positives   0/4  0%
+```
+
+Useful flags:
+
+```powershell
+python evals\run_eval.py --name empty-division   # one case
+python evals\run_eval.py --json                  # machine-readable
+python evals\run_eval.py --delay 2               # gentler on free tiers
+python evals\run_eval.py --min-recall 0.8 --max-fp 0.1
+```
+
+Exit code `1` means the run fell below the thresholds, so a prompt change that trades recall for fewer findings (or the reverse) shows up as a number instead of a vibe. The `Accuracy eval` workflow runs the same thing weekly and on demand.
+
+Two notes from using it:
+
+- The model is not deterministic at `temperature=0.1`. One run can flag something the next run doesn't; judge thresholds over a few runs, not one.
+- Its first run exposed two real gaps: no retry on `429` (fixed with backoff that honours `Retry-After`) and speculative "add error handling" findings on clean files (fixed in the system prompt).
 
 ## Notes / limitations
 

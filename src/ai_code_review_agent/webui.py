@@ -6,9 +6,11 @@ review pipeline as the CLI. Standard library only, like the rest of the tool.
 
 from __future__ import annotations
 
+import hmac
 import html
 import json
 import os
+import secrets
 import sys
 import threading
 import time
@@ -16,6 +18,7 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import __version__
 from .reviewer import DEFAULT_MODEL, ReviewError, ReviewResult, _get_config, review_code
@@ -24,6 +27,35 @@ MAX_BODY_BYTES = 512 * 1024
 MAX_CODE_CHARS = 120_000
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _hostname(host_header: str) -> str:
+    """Return the bare hostname from a Host header or URL, lowercased."""
+    value = host_header.strip()
+    if "://" in value:
+        value = urlsplit(value).netloc or urlsplit(value).path
+    if value.startswith("["):  # [::1]:8765
+        return value[1 : value.find("]")].lower()
+    return value.rsplit(":", 1)[0].lower() if ":" in value else value.lower()
+
+
+def request_is_local(host_header: str | None, origin: str | None, bind_host: str) -> bool:
+    """Reject cross-site requests and DNS-rebinding attempts.
+
+    The page is only served to a client that can read it, so a token check in
+    the handler does the heavy lifting; this keeps the Host/Origin surface
+    honest before any work happens.
+    """
+    if not host_header:
+        return False
+    host = _hostname(host_header)
+    if bind_host in LOOPBACK_HOSTS and host not in LOOPBACK_HOSTS:
+        return False
+    if origin:
+        origin_host = _hostname(origin)
+        if not origin_host or origin_host != host:
+            return False
+    return True
 
 PAGE = r"""<!doctype html>
 <html lang="en">
@@ -275,6 +307,7 @@ __NOTICE__
 <footer>Runs on your machine. The API key stays in the server process.</footer>
 <script>
   const $ = (id) => document.getElementById(id);
+  const TOKEN = "__TOKEN__";
   const code = $("code");
   const run = $("run");
 
@@ -370,7 +403,7 @@ __NOTICE__
     try {
       const res = await fetch("/api/review", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-AICR-Token": TOKEN },
         body: JSON.stringify(body)
       });
       const data = await res.json().catch(() => ({ ok: false, error: "Server returned HTTP " + res.status + "." }));
@@ -402,11 +435,12 @@ NOTICE = (
 )
 
 
-def render_page(model: str, *, has_api_key: bool = True) -> str:
+def render_page(model: str, *, has_api_key: bool = True, token: str = "") -> str:
     """Return the single-page UI with server details filled in."""
     return (
         PAGE.replace("__MODEL__", html.escape(model))
         .replace("__VERSION__", html.escape(__version__))
+        .replace("__TOKEN__", html.escape(token))
         .replace("__NOTICE__", "" if has_api_key else NOTICE)
     )
 
@@ -455,7 +489,13 @@ def validate_payload(data: Any) -> dict[str, str]:
 
 
 def _make_handler(options: dict[str, Any]):
-    page = render_page(options["model_name"], has_api_key=options["has_api_key"])
+    page = render_page(
+        options["model_name"],
+        has_api_key=options["has_api_key"],
+        token=options["token"],
+    )
+    token = options["token"]
+    bind_host = options["bind_host"]
 
     class Handler(BaseHTTPRequestHandler):
         server_version = f"aicr/{__version__}"
@@ -469,6 +509,9 @@ def _make_handler(options: dict[str, Any]):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
@@ -477,17 +520,48 @@ def _make_handler(options: dict[str, Any]):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self._send(status, body, "application/json; charset=utf-8")
 
+        def _reject(self, status: HTTPStatus, message: str) -> None:
+            # Rejections can happen before the request body is read; closing the
+            # connection keeps the unread bytes from desyncing the next request.
+            self.close_connection = True
+            self._send_json(status, {"ok": False, "error": message})
+
+        def handle(self) -> None:  # noqa: D401 - BaseHTTPRequestHandler API
+            try:
+                super().handle()
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                # The browser closed the tab or refreshed mid-request.
+                pass
+
+        def _origin_ok(self) -> bool:
+            return request_is_local(self.headers.get("Host"), self.headers.get("Origin"), bind_host)
+
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+            if not self._origin_ok():
+                self._reject(HTTPStatus.FORBIDDEN, "Cross-site request refused.")
+                return
             if self.path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, page.encode("utf-8"), "text/html; charset=utf-8")
             elif self.path == "/api/health":
                 self._send_json(HTTPStatus.OK, {"ok": True, "version": __version__})
             else:
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
+                self._reject(HTTPStatus.NOT_FOUND, "Not found.")
 
         def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
             if self.path != "/api/review":
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
+                self._reject(HTTPStatus.NOT_FOUND, "Not found.")
+                return
+            if not self._origin_ok():
+                self._reject(HTTPStatus.FORBIDDEN, "Cross-site request refused.")
+                return
+            content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if content_type != "application/json":
+                # Blocks the cross-site "simple request" trick that skips preflight.
+                self._reject(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Expected application/json.")
+                return
+            supplied = self.headers.get("X-AICR-Token") or ""
+            if not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+                self._reject(HTTPStatus.FORBIDDEN, "Missing or invalid session token.")
                 return
 
             try:
@@ -495,7 +569,7 @@ def _make_handler(options: dict[str, Any]):
             except ValueError:
                 length = -1
             if length < 0 or length > MAX_BODY_BYTES:
-                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "Request body is too large."})
+                self._reject(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large.")
                 return
 
             raw = self.rfile.read(length) if length else b""
@@ -503,10 +577,10 @@ def _make_handler(options: dict[str, Any]):
                 payload = json.loads(raw.decode("utf-8") or "{}")
                 fields = validate_payload(payload)
             except (UnicodeDecodeError, json.JSONDecodeError):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Body must be valid UTF-8 JSON."})
+                self._reject(HTTPStatus.BAD_REQUEST, "Body must be valid UTF-8 JSON.")
                 return
             except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                self._reject(HTTPStatus.BAD_REQUEST, str(exc))
                 return
 
             started = time.monotonic()
@@ -558,6 +632,8 @@ def serve(
         "api_key": api_key,
         "timeout": timeout,
         "has_api_key": has_api_key,
+        "bind_host": host,
+        "token": secrets.token_urlsafe(32),
     }
 
     try:
