@@ -18,6 +18,22 @@ RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 MAX_RETRIES = 3
 
 
+def _reasoning_effort(base_url: str, model: str) -> str | None:
+    """Reasoning budget for models that expose one.
+
+    Groq's gpt-oss models reason by default and can spend the whole completion
+    budget before writing an answer, which shows up as an empty JSON response.
+    Low effort leaves room for the review. Other providers get no extra field.
+    """
+    raw = os.environ.get("AICR_REASONING_EFFORT", "").strip()
+    if raw:
+        return raw
+    hint = f"{base_url} {model}".lower()
+    if "groq" in hint or "gpt-oss" in hint:
+        return "low"
+    return None
+
+
 class ReviewError(RuntimeError):
     """Raised when the review cannot be completed."""
 
@@ -50,6 +66,8 @@ class ReviewResult:
     verdict: str = "comment"
     raw: dict[str, Any] = field(default_factory=dict)
     usage: dict[str, Any] | None = None
+    chunks: int = 1
+    truncated: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ReviewResult":
@@ -226,6 +244,9 @@ def call_llm_response(
         ],
         "response_format": {"type": "json_object"},
     }
+    effort = _reasoning_effort(base_url, model)
+    if effort:
+        payload["reasoning_effort"] = effort
     parsed = _post_chat(payload, api_key=api_key, base_url=base_url, timeout=timeout)
 
     try:
@@ -277,6 +298,9 @@ def call_llm_message(
         "temperature": temperature,
         "messages": messages,
     }
+    effort = _reasoning_effort(base_url, model)
+    if effort:
+        payload["reasoning_effort"] = effort
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"

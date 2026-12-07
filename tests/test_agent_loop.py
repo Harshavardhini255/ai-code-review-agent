@@ -104,3 +104,59 @@ def test_agent_stops_at_max_steps(tmp_path):
     assert len(result["steps"]) == 2
     assert all(step["ok"] is False for step in result["steps"])
     assert "not found" in result["steps"][0]["error"].lower()
+
+
+def test_agent_prompt_includes_base_ref(tmp_path):
+    final = ({"role": "assistant", "content": "ok"}, USAGE)
+    with patch.object(tool_agent, "call_llm_message", return_value=final) as fake:
+        result = tool_agent.run_tool_agent(
+            "Review the last commit.",
+            root=str(tmp_path),
+            base="HEAD~1",
+            api_key="test-key",
+            base_url="http://localhost:1/v1",
+            model="test-model",
+            max_steps=1,
+        )
+
+    system = fake.call_args.kwargs["messages"][0]["content"]
+    assert "HEAD~1" in system
+    assert "base='HEAD~1'" in system
+    assert result["answer"] == "ok"
+
+
+def test_agent_injects_base_into_tool_calls(tmp_path):
+    (tmp_path / "service.py").write_text(
+        "def display_name(user):\n    return user.get('name')\n",
+        encoding="utf-8",
+    )
+    tool_call = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_base",
+                "type": "function",
+                "function": {
+                    "name": "analyze_impact",
+                    "arguments": json.dumps({"diff": DIFF, "root": str(tmp_path)}),
+                },
+            }
+        ],
+    }
+    final = {"role": "assistant", "content": "done"}
+    replies = iter([(tool_call, USAGE), (final, USAGE)])
+
+    with patch.object(tool_agent, "call_llm_message", side_effect=lambda **kwargs: next(replies)):
+        result = tool_agent.run_tool_agent(
+            "Analyze.",
+            root=str(tmp_path),
+            base="HEAD~1",
+            api_key="test-key",
+            base_url="http://localhost:1/v1",
+            model="test-model",
+            max_steps=2,
+        )
+
+    assert result["steps"][0]["arguments"]["base"] == "HEAD~1"
+    assert result["steps"][0]["ok"] is True
