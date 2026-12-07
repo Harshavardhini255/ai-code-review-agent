@@ -643,7 +643,10 @@ __NOTICE__
     verdict.className = data.verdict === "approve" ? "good" : data.verdict === "request_changes" ? "bad" : "warn";
 
     const total = data.totals.total || 0;
-    $("elapsed").textContent = total + (total === 1 ? " finding" : " findings") + " · " + data.elapsed_ms + " ms";
+    const usage = data.usage && data.usage.prompt_tokens
+      ? " · " + (data.usage.estimated ? "~" : "") + data.usage.prompt_tokens.toLocaleString() + " prompt tokens"
+      : "";
+    $("elapsed").textContent = total + (total === 1 ? " finding" : " findings") + " · " + data.elapsed_ms + " ms" + usage;
     $("summary").textContent = data.summary || "";
 
     const totals = $("totals");
@@ -818,6 +821,7 @@ def build_report(result: ReviewResult, elapsed_ms: int) -> dict[str, Any]:
         ],
         "totals": totals,
         "elapsed_ms": elapsed_ms,
+        "usage": result.usage,
     }
 
 

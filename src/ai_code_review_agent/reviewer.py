@@ -9,6 +9,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
+from .impact import estimate_tokens
 from .prompts import SYSTEM_PROMPT, build_user_prompt
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -48,6 +49,7 @@ class ReviewResult:
     findings: list[Finding] = field(default_factory=list)
     verdict: str = "comment"
     raw: dict[str, Any] = field(default_factory=dict)
+    usage: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ReviewResult":
@@ -58,6 +60,23 @@ class ReviewResult:
             verdict=str(data.get("verdict", "comment")).strip().lower(),
             raw=data,
         )
+
+
+@dataclass
+class LLMResponse:
+    content: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    estimated: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+            "estimated": self.estimated,
+        }
 
 
 def _load_dotenv() -> None:
@@ -141,7 +160,16 @@ def suggested_delay(detail: str, attempt: int, retry_after: str | None = None) -
     return float(min(2**attempt, 16))
 
 
-def call_llm(*, system: str, user: str, api_key: str, base_url: str, model: str, timeout: int = 60) -> str:
+def call_llm_response(
+    *,
+    system: str,
+    user: str,
+    api_key: str,
+    base_url: str,
+    model: str,
+    timeout: int = 60,
+) -> LLMResponse:
+    """Call the chat completions endpoint and keep the token usage report."""
     endpoint = f"{base_url}/chat/completions"
     payload = {
         "model": model,
@@ -193,9 +221,42 @@ def call_llm(*, system: str, user: str, api_key: str, base_url: str, model: str,
         raise ReviewError(f"API returned non-JSON response: {body[:300]}") from exc
 
     try:
-        return parsed["choices"][0]["message"]["content"]
+        content = parsed["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         raise ReviewError(f"Unexpected API response shape: {json.dumps(parsed)[:500]}") from exc
+
+    usage = parsed.get("usage") if isinstance(parsed, dict) else None
+    if isinstance(usage, dict) and usage.get("prompt_tokens") is not None:
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+        estimated = False
+    else:
+        # Some proxies strip the usage block; fall back to a character estimate.
+        prompt_tokens = estimate_tokens(system) + estimate_tokens(user)
+        completion_tokens = estimate_tokens(content)
+        total_tokens = prompt_tokens + completion_tokens
+        estimated = True
+
+    return LLMResponse(
+        content=content,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        estimated=estimated,
+    )
+
+
+def call_llm(*, system: str, user: str, api_key: str, base_url: str, model: str, timeout: int = 60) -> str:
+    """Content-only wrapper kept for callers that do not need usage."""
+    return call_llm_response(
+        system=system,
+        user=user,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        timeout=timeout,
+    ).content
 
 
 def review_code(
@@ -215,7 +276,7 @@ def review_code(
 
     key, url, mdl = _get_config(api_key, base_url, model)
     user_prompt = build_user_prompt(filename=filename, code=code, diff=diff, context=context)
-    content = call_llm(
+    response = call_llm_response(
         system=SYSTEM_PROMPT,
         user=user_prompt,
         api_key=key,
@@ -223,5 +284,7 @@ def review_code(
         model=mdl,
         timeout=timeout,
     )
-    parsed = _extract_json(content)
-    return ReviewResult.from_dict(parsed)
+    parsed = _extract_json(response.content)
+    result = ReviewResult.from_dict(parsed)
+    result.usage = response.as_dict()
+    return result

@@ -6,7 +6,9 @@ Usage:
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import sys
+import tempfile
 import traceback
 from pathlib import Path
 
@@ -33,8 +35,11 @@ def main() -> int:
             fn = getattr(module, name)
             if not callable(fn):
                 continue
+            kwargs = {}
+            if "tmp_path" in inspect.signature(fn).parameters:
+                kwargs["tmp_path"] = Path(tempfile.mkdtemp(prefix="aicr-test-"))
             try:
-                fn()
+                fn(**kwargs)
             except Exception:
                 failed += 1
                 print(f"FAIL {path.name}::{name}")
