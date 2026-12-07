@@ -193,8 +193,9 @@ Impacted callers (1):
   caller.py:5     greet -> display_name
 
 Files pulled into context: service.py, caller.py
-Smart context: ~142 tokens
-Full codebase: ~688 tokens
+Patch: ~94 tokens
+Smart context: ~142 tokens (prompt ~236)
+Full codebase: ~688 tokens (prompt ~782)
 ```
 
 `examples/impact_case/` is a small service with one planted contract break: `display_name` starts returning `None`, and `caller.py` concatenates the result without checking. `aicr compare` runs the same patch through all three strategies:
@@ -344,7 +345,8 @@ Two notes from using it:
 - Review quality depends on the model you configure.
 - The agent reviews the code you provide; it does not execute it.
 - The call graph is static. Calls through variables, `getattr`, dynamic dispatch, and monkeypatching are not resolved, so a caller can be missed. Tests are not scanned as callers to keep the context focused.
-- Long caller lists are capped (40) and the context is budgeted, so a very large blast radius is a subset, not a dump.
+- Long caller lists are capped (40) and the context is budgeted to about 24k characters, so a very large blast radius is a subset, not a dump. Functions whose lines are entirely added in the diff are listed but not re-sent, since the patch already contains them.
+- If the patch itself is larger than the model's per-request limit, no context strategy fits. Split the review with `--path` or use a model with a larger window; `aicr impact` prints the estimated size before you spend a call.
 - Full-codebase mode stops at roughly 180k characters of source; check the token count before using it on a large repository.
 - For large files/diffs, consider reviewing specific files to stay within model context limits.
 - Treat API keys as secrets; do not commit `.env`.

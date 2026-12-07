@@ -6,6 +6,7 @@ from ai_code_review_agent.impact import (
     functions_in,
     impact_context,
     module_name,
+    parse_diff,
     parse_diff_ranges,
 )
 
@@ -41,6 +42,47 @@ def test_parse_diff_ranges_handles_multiple_files_and_deletions():
         "-gone()\n"
     )
     assert parse_diff_ranges(diff) == {"a.py": [(2, 2)]}
+
+
+def test_parse_diff_tracks_added_lines():
+    diff = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        " one\n"
+        "+two\n"
+        "+three\n"
+        " four\n"
+    )
+    change = parse_diff(diff)["app.py"]
+    assert change.ranges == [(1, 4)]
+    assert change.added == [(2, 3)]
+
+
+def test_fully_added_functions_are_listed_but_not_repeated(tmp_path):
+    (tmp_path / "new.py").write_text("def fresh():\n    return 1\n", encoding="utf-8")
+    diff = (
+        "diff --git a/new.py b/new.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/new.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def fresh():\n"
+        "+    return 1\n"
+    )
+    impact = analyze_diff(diff, root=tmp_path)
+    assert [(f.name, f.added) for f in impact.changed] == [("fresh", True)]
+    context = impact_context(impact)
+    assert "fresh (new.py:1-2, fully visible in the diff)" in context
+    assert "### Changed: new.py::fresh" not in context
+
+
+def test_partially_added_function_body_is_still_sent():
+    diff = (FIXTURE / "change.diff").read_text(encoding="utf-8")
+    impact = analyze_diff(diff, root=FIXTURE)
+    assert impact.changed[0].added is False
+    assert "### Changed: service.py::display_name" in impact_context(impact)
 
 
 def test_functions_in_qualifies_nested_and_methods():

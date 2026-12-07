@@ -190,7 +190,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
     return 1 if result.verdict == "request_changes" else 0
 
 
-def _format_impact(impact, *, context_tokens: int, full_tokens: int) -> str:
+def _format_impact(impact, *, context_tokens: int, full_tokens: int, diff_tokens: int) -> str:
     lines = ["IMPACT ANALYSIS", "=" * 72]
     if impact.changed:
         lines.append(f"Changed functions ({len(impact.changed)}):")
@@ -209,8 +209,9 @@ def _format_impact(impact, *, context_tokens: int, full_tokens: int) -> str:
 
     lines.append("")
     lines.append(f"Files pulled into context: {', '.join(impact.files) or 'none'}")
-    lines.append(f"Smart context: ~{context_tokens:,} tokens")
-    lines.append(f"Full codebase: ~{full_tokens:,} tokens")
+    lines.append(f"Patch: ~{diff_tokens:,} tokens")
+    lines.append(f"Smart context: ~{context_tokens:,} tokens (prompt ~{diff_tokens + context_tokens:,})")
+    lines.append(f"Full codebase: ~{full_tokens:,} tokens (prompt ~{diff_tokens + full_tokens:,})")
     if impact.truncated:
         lines.append("Caller list truncated at the limit.")
     return "\n".join(lines)
@@ -230,6 +231,7 @@ def cmd_impact(args: argparse.Namespace) -> int:
     context = impact_context(impact)
     context_tokens = estimate_tokens(context)
     full_tokens = estimate_tokens(full_codebase_context(root))
+    diff_tokens = estimate_tokens(diff)
 
     if args.format == "json":
         payload = {
@@ -242,6 +244,7 @@ def cmd_impact(args: argparse.Namespace) -> int:
                     "start": f.start,
                     "end": f.end,
                     "location": f.location,
+                    "added": f.added,
                 }
                 for f in impact.changed
             ],
@@ -257,13 +260,23 @@ def cmd_impact(args: argparse.Namespace) -> int:
             ],
             "files": impact.files,
             "truncated": impact.truncated,
+            "diff_tokens": diff_tokens,
             "context_tokens": context_tokens,
             "context_chars": len(context),
+            "smart_prompt_tokens": diff_tokens + context_tokens,
             "full_codebase_tokens": full_tokens,
+            "full_prompt_tokens": diff_tokens + full_tokens,
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        print(_format_impact(impact, context_tokens=context_tokens, full_tokens=full_tokens))
+        print(
+            _format_impact(
+                impact,
+                context_tokens=context_tokens,
+                full_tokens=full_tokens,
+                diff_tokens=diff_tokens,
+            )
+        )
     return 0
 
 

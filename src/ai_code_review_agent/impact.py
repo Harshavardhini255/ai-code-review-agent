@@ -32,7 +32,7 @@ SKIP_DIRS = {
     "site-packages",
 }
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-CONTEXT_BUDGET = 60_000
+CONTEXT_BUDGET = 24_000
 MAX_CALLERS = 40
 
 
@@ -43,6 +43,7 @@ class ChangedFunction:
     start: int
     end: int
     source: str
+    added: bool = False
 
     @property
     def location(self) -> str:
@@ -114,30 +115,69 @@ def estimate_tokens(text: str) -> int:
     return max(1, round(len(text) / 4))
 
 
-def parse_diff_ranges(diff: str) -> dict[str, list[tuple[int, int]]]:
-    """Map each touched file to the new-side line ranges its hunks cover."""
-    ranges: dict[str, list[tuple[int, int]]] = {}
-    current: str | None = None
+@dataclass
+class FileChange:
+    """New-side line ranges a file's hunks touch, and which lines were added."""
+
+    ranges: list[tuple[int, int]] = field(default_factory=list)
+    added: list[tuple[int, int]] = field(default_factory=list)
+
+
+def _merge_range(ranges: list[tuple[int, int]], line: int) -> None:
+    if ranges and ranges[-1][1] + 1 == line:
+        ranges[-1] = (ranges[-1][0], line)
+    else:
+        ranges.append((line, line))
+
+
+def parse_diff(diff: str) -> dict[str, FileChange]:
+    """Map each touched file to hunk spans and added lines."""
+    files: dict[str, FileChange] = {}
+    current: FileChange | None = None
+    new_line = 0
+    in_hunk = False
     for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            current = None
+            in_hunk = False
+            continue
         if line.startswith("+++ "):
             target = line[4:].strip()
             if target == "/dev/null":
                 current = None
-                continue
-            if target.startswith("b/"):
-                target = target[2:]
-            current = target
-            ranges.setdefault(current, [])
+            else:
+                if target.startswith("b/"):
+                    target = target[2:]
+                current = files.setdefault(target, FileChange())
+            in_hunk = False
             continue
-        if current is None:
+        if line.startswith("--- ") or line.startswith("index "):
             continue
         match = HUNK_RE.match(line)
-        if not match:
+        if match and current is not None:
+            start = int(match.group(1))
+            count = int(match.group(2)) if match.group(2) is not None else 1
+            current.ranges.append((start, start + max(count - 1, 0)))
+            new_line = start
+            in_hunk = True
             continue
-        start = int(match.group(1))
-        count = int(match.group(2)) if match.group(2) is not None else 1
-        ranges[current].append((start, start + max(count - 1, 0)))
-    return ranges
+        if not in_hunk or current is None:
+            continue
+        if line.startswith("\\"):
+            continue
+        if line.startswith("+"):
+            _merge_range(current.added, new_line)
+            new_line += 1
+        elif line.startswith("-"):
+            continue
+        else:
+            new_line += 1
+    return files
+
+
+def parse_diff_ranges(diff: str) -> dict[str, list[tuple[int, int]]]:
+    """Map each touched file to the new-side line ranges its hunks cover."""
+    return {path: change.ranges for path, change in parse_diff(diff).items()}
 
 
 def module_name(path: str) -> str:
@@ -380,12 +420,25 @@ def find_callers(
     return callers[:max_callers], truncated
 
 
+def _fully_added(start: int, end: int, added: list[tuple[int, int]]) -> bool:
+    """True when every line of a span is a '+' line already shown in the diff."""
+    line = start
+    for first, last in added:
+        if first > line:
+            return False
+        if first <= line <= last:
+            line = last + 1
+        if line > end:
+            return True
+    return line > end
+
+
 def analyze_diff(diff: str, root: str | Path = ".", *, depth: int = 1, max_callers: int = MAX_CALLERS) -> Impact:
     """Locate changed functions for a diff and the project code that calls them."""
     base = Path(root)
-    ranges = parse_diff_ranges(diff)
+    files = parse_diff(diff)
     changed: list[ChangedFunction] = []
-    for path, spans in ranges.items():
+    for path, change in files.items():
         if not path.endswith(".py"):
             continue
         target = base / path
@@ -397,7 +450,7 @@ def analyze_diff(diff: str, root: str | Path = ".", *, depth: int = 1, max_calle
         except (OSError, SyntaxError, UnicodeError):
             continue
         for function in functions:
-            if any(_overlaps(function.start, function.end, start, end) for start, end in spans):
+            if any(_overlaps(function.start, function.end, start, end) for start, end in change.ranges):
                 changed.append(
                     ChangedFunction(
                         path=path,
@@ -405,6 +458,7 @@ def analyze_diff(diff: str, root: str | Path = ".", *, depth: int = 1, max_calle
                         start=function.start,
                         end=function.end,
                         source=function.source,
+                        added=_fully_added(function.start, function.end, change.added),
                     )
                 )
 
@@ -435,7 +489,8 @@ def impact_context(impact: Impact, *, budget: int = CONTEXT_BUDGET) -> str:
     if impact.changed:
         lines.append("\n## Changed functions")
         for function in impact.changed:
-            lines.append(f"- {function.name} ({function.path}:{function.start}-{function.end})")
+            label = ", fully visible in the diff" if function.added else ""
+            lines.append(f"- {function.name} ({function.path}:{function.start}-{function.end}{label})")
 
     if impact.callers:
         lines.append("\n## Callers of changed functions")
@@ -448,6 +503,10 @@ def impact_context(impact: Impact, *, budget: int = CONTEXT_BUDGET) -> str:
     body: list[str] = []
     size = len("\n".join(lines))
     for function in impact.changed:
+        if function.added:
+            # The diff already contains every line; sending it again doubles
+            # the prompt for no new information.
+            continue
         block = f"\n### Changed: {function.path}::{function.name}\n```python\n{function.source}\n```"
         if size + len(block) > budget:
             break
@@ -466,8 +525,9 @@ def impact_context(impact: Impact, *, budget: int = CONTEXT_BUDGET) -> str:
 
     header = "\n".join(lines)
     note = ""
+    expected = sum(1 for function in impact.changed if not function.added) + len(impact.callers)
     if impact.truncated:
         note = "\n\n(Caller list truncated; this is a subset of the impact.)"
-    elif len(body) < len(impact.changed) + len(impact.callers):
+    elif len(body) < expected:
         note = "\n\n(Some bodies omitted to stay within the context budget.)"
     return header + "\n" + "".join(body) + note
