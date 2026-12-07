@@ -20,6 +20,8 @@ def test_render_page_fills_placeholders():
     assert "openai/gpt-oss-120b" in page
     assert __version__ in page
     assert "tok_123" in page
+    assert 'id="filters"' in page
+    assert 'id="copy"' in page
     assert "No API key configured" not in page
 
 

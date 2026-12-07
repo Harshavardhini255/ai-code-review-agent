@@ -235,6 +235,29 @@ PAGE = r"""<!doctype html>
   .totals .high { color: var(--high); }
   .totals .medium { color: var(--medium); }
   .totals .low { color: var(--low); }
+  .report-tools {
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    margin-top: 14px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .filters { display: flex; gap: 2px; }
+  .filters button {
+    background: none;
+    border: 0;
+    border-radius: 0;
+    padding: 2px 6px;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .filters button:hover { color: var(--ink); }
+  .filters button[aria-pressed="true"] { color: var(--ink); box-shadow: inset 0 -2px 0 var(--ink); }
+  .report-tools .copy { margin-left: auto; }
+  .loc { cursor: pointer; }
+  .loc[data-copied]::after { content: " copied"; color: #1f6b3a; font-size: 10.5px; letter-spacing: 0; }
   .finding { padding: 16px 0 14px 12px; border-bottom: 1px solid var(--rule); border-left: 2px solid var(--rule-dark); }
   .finding.high { border-left-color: var(--high); }
   .finding.medium { border-left-color: var(--medium); }
@@ -322,6 +345,10 @@ __NOTICE__
       </div>
       <p id="summary" class="summary"></p>
       <p id="totals" class="totals"></p>
+      <div id="tools" class="report-tools hidden">
+        <div id="filters" class="filters" role="group" aria-label="Filter findings by severity"></div>
+        <button id="copy" class="plain copy" type="button">copy as markdown</button>
+      </div>
       <div id="findings"></div>
     </div>
   </section>
@@ -374,6 +401,8 @@ __NOTICE__
   let saveTimer = 0;
   let ticker = 0;
   let startedAt = 0;
+  let lastReport = null;
+  let filter = "all";
 
   function updateCount() {
     $("counter").textContent = buffers[mode].length.toLocaleString() + " chars";
@@ -427,6 +456,125 @@ __NOTICE__
     $("report").classList.add("hidden");
     $("error").classList.remove("hidden");
     $("error").textContent = message;
+  }
+
+  async function copyText(value) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch (err) {
+      // http on a LAN address is not a secure context, so fall back.
+      const scratch = document.createElement("textarea");
+      scratch.value = value;
+      scratch.setAttribute("readonly", "");
+      scratch.style.position = "fixed";
+      scratch.style.opacity = "0";
+      document.body.appendChild(scratch);
+      scratch.select();
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch (copyErr) { ok = false; }
+      scratch.remove();
+      return ok;
+    }
+  }
+
+  function asMarkdown(report) {
+    const lines = [];
+    const counts = report.totals;
+    lines.push("## Review: " + String(report.verdict || "comment").replace(/_/g, " "));
+    lines.push("");
+    const bits = [];
+    ["high", "medium", "low"].forEach((severity) => {
+      if (counts[severity]) bits.push(counts[severity] + " " + severity);
+    });
+    lines.push(counts.total + (counts.total === 1 ? " finding" : " findings") + (bits.length ? " (" + bits.join(", ") + ")" : ""));
+    lines.push("");
+    if (report.summary) {
+      lines.push(report.summary);
+      lines.push("");
+    }
+    report.findings.forEach((finding, index) => {
+      lines.push("### " + (index + 1) + ". [" + finding.severity.toUpperCase() + "] " + finding.category + " — " + finding.location);
+      lines.push("");
+      lines.push(finding.issue);
+      if (finding.evidence) {
+        lines.push("");
+        lines.push("```");
+        lines.push(finding.evidence);
+        lines.push("```");
+      }
+      if (finding.suggestion) {
+        lines.push("");
+        lines.push("**Fix:** " + finding.suggestion);
+      }
+      lines.push("");
+    });
+    return lines.join("\n").trimEnd() + "\n";
+  }
+
+  function paintFilters() {
+    const filters = $("filters");
+    filters.replaceChildren();
+    if (!lastReport || !lastReport.findings.length) return;
+    const options = [{ key: "all", label: "all", count: lastReport.totals.total }];
+    ["high", "medium", "low"].forEach((severity) => {
+      if (lastReport.totals[severity]) {
+        options.push({ key: severity, label: severity, count: lastReport.totals[severity] });
+      }
+    });
+    options.forEach((option) => {
+      const button = el("button", null, option.label + " " + option.count);
+      button.type = "button";
+      button.setAttribute("aria-pressed", String(filter === option.key));
+      button.addEventListener("click", () => {
+        filter = option.key;
+        paintFilters();
+        paintFindings();
+      });
+      filters.appendChild(button);
+    });
+  }
+
+  function paintFindings() {
+    const list = $("findings");
+    list.replaceChildren();
+    if (!lastReport) return;
+    const all = lastReport.findings;
+    if (!all.length) {
+      list.appendChild(el("p", "idle", "No issues found."));
+      return;
+    }
+    const shown = filter === "all" ? all : all.filter((finding) => finding.severity === filter);
+    shown.forEach((finding) => {
+      const card = el("article", "finding " + finding.severity);
+      const top = el("div", "top");
+      const loc = el("span", "loc", finding.location);
+      loc.title = "Click to copy the location";
+      loc.addEventListener("click", () => {
+        copyText(finding.location).then((ok) => {
+          if (!ok) return;
+          loc.dataset.copied = "1";
+          setTimeout(() => { delete loc.dataset.copied; }, 1200);
+        });
+      });
+      top.appendChild(loc);
+      top.appendChild(el("span", "sev " + finding.severity, finding.severity));
+      top.appendChild(el("span", "cat", finding.category));
+      card.appendChild(top);
+      card.appendChild(el("p", "issue", finding.issue));
+      if (finding.evidence) {
+        const pre = el("pre");
+        pre.textContent = finding.evidence;
+        card.appendChild(pre);
+      }
+      if (finding.suggestion) {
+        const p = el("p", "fix");
+        p.appendChild(el("b", null, "Fix: "));
+        p.appendChild(document.createTextNode(finding.suggestion));
+        card.appendChild(p);
+      }
+      list.appendChild(card);
+    });
   }
 
   function paintElapsed() {
@@ -508,33 +656,11 @@ __NOTICE__
       totals.appendChild(span);
     });
 
-    const list = $("findings");
-    list.replaceChildren();
-    if (!data.findings.length) {
-      list.appendChild(el("p", "idle", "No issues found."));
-      return;
-    }
-    data.findings.forEach((f) => {
-      const card = el("article", "finding " + f.severity);
-      const top = el("div", "top");
-      top.appendChild(el("span", "loc", f.location));
-      top.appendChild(el("span", "sev " + f.severity, f.severity));
-      top.appendChild(el("span", "cat", f.category));
-      card.appendChild(top);
-      card.appendChild(el("p", "issue", f.issue));
-      if (f.evidence) {
-        const pre = el("pre");
-        pre.textContent = f.evidence;
-        card.appendChild(pre);
-      }
-      if (f.suggestion) {
-        const p = el("p", "fix");
-        p.appendChild(el("b", null, "Fix: "));
-        p.appendChild(document.createTextNode(f.suggestion));
-        card.appendChild(p);
-      }
-      list.appendChild(card);
-    });
+    lastReport = data;
+    filter = "all";
+    $("tools").classList.toggle("hidden", !data.findings.length);
+    paintFilters();
+    paintFindings();
   }
 
   async function submit() {
@@ -589,6 +715,8 @@ __NOTICE__
     buffers[mode] = "";
     text.value = "";
     name.value = "";
+    lastReport = null;
+    filter = "all";
     try { localStorage.removeItem(DRAFT_KEY); } catch (err) { /* ignore */ }
     $("error").classList.add("hidden");
     $("report").classList.add("hidden");
@@ -597,10 +725,18 @@ __NOTICE__
     text.focus();
   });
 
-  $("open").addEventListener("click", () => $("file").click());
-  $("file").addEventListener("change", (event) => {
+  $("open").addEventListener("click", () => $("file").click());  $("file").addEventListener("change", (event) => {
     loadFile(event.target.files[0]);
     event.target.value = "";
+  });
+
+  $("copy").addEventListener("click", () => {
+    if (!lastReport) return;
+    const button = $("copy");
+    copyText(asMarkdown(lastReport)).then((ok) => {
+      button.textContent = ok ? "copied" : "copy failed";
+      setTimeout(() => { button.textContent = "copy as markdown"; }, 1400);
+    });
   });
 
   run.addEventListener("click", submit);
