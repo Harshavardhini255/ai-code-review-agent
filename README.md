@@ -255,6 +255,15 @@ aicr diff --mode full              # entire project source
 
 Large diffs are split by file (then by hunk) into chunks that fit the prompt budget, reviewed, and merged; `usage.chunks` reports how many calls ran and `truncated` flags any trimmed context. If one chunk fails, the rest still report and `usage.errors` lists the failure. Set `AICR_MAX_PROMPT_TOKENS` to match your provider's window.
 
+### Review a GitHub pull request by URL
+
+```powershell
+python -m ai_code_review_agent review-pr https://github.com/owner/repo/pull/123
+python -m ai_code_review_agent review-pr https://github.com/owner/repo/pull/123 --mode diff
+```
+
+It fetches the PR's `.diff`, then runs the same impact-aware review pipeline. Use `--root` to point at a local checkout so the call graph can find callers; without it the current folder is used.
+
 ### Impact-aware reviews
 
 A diff cannot show that a caller now passes the wrong thing. `aicr impact` shows what the changed lines touch without spending an API call:
