@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from ai_code_review_agent.git_utils import DiffResult
 from ai_code_review_agent.toolbox import (
+    _github_pr_diff_url,
     analyze_impact,
     dispatch,
     load_diff,
@@ -43,6 +44,16 @@ def test_tool_schemas_cover_the_toolbox():
     for schema in schemas:
         assert schema["type"] == "function"
         assert schema["function"]["parameters"]["type"] == "object"
+
+
+def test_github_pr_url_maps_to_diff_url():
+    assert _github_pr_diff_url("https://github.com/owner/repo/pull/17") == (
+        "https://github.com/owner/repo/pull/17.diff"
+    )
+    assert _github_pr_diff_url("https://github.com/owner/repo/pull/17.diff") == (
+        "https://github.com/owner/repo/pull/17.diff"
+    )
+    assert _github_pr_diff_url("https://example.com/owner/repo/pull/17") is None
 
 
 def test_unknown_tool_is_rejected():

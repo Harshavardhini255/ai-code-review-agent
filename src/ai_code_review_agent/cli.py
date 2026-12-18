@@ -17,6 +17,7 @@ from .modes import (
     run_comparison,
 )
 from .reviewer import ReviewError, ReviewResult, review_code
+from .toolbox import fetch_pr_diff
 
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 SEVERITY_ICON = {"high": "[HIGH]", "medium": "[MEDIUM]", "low": "[LOW]"}
@@ -179,6 +180,50 @@ def cmd_diff(args: argparse.Namespace) -> int:
         timeout=args.timeout,
     )
     _print_result(result, filename, args.format)
+    chunks = int((result.usage or {}).get("chunks") or 1)
+    if chunks > 1:
+        suffix = " (some context trimmed)" if result.truncated else ""
+        print(
+            f"\nLarge diff: reviewed in {chunks} chunks to fit the model limit{suffix}.",
+            file=sys.stderr,
+        )
+    if mode == "smart" and impact is not None and impact.callers and result.findings:
+        print(
+            f"\nImpact context: {len(impact.changed)} changed function(s), "
+            f"{len(impact.callers)} caller(s) from {len(impact.files)} file(s).",
+            file=sys.stderr,
+        )
+    return 1 if result.verdict == "request_changes" else 0
+
+
+def cmd_review_pr(args: argparse.Namespace) -> int:
+    """Review a GitHub pull request from its URL."""
+    try:
+        diff, source = fetch_pr_diff(args.pr_url)
+    except ValueError as exc:
+        raise ReviewError(str(exc)) from exc
+    if not diff.strip():
+        print("No changes found in this pull request.")
+        return 0
+
+    mode = getattr(args, "mode", "smart")
+    root = _analysis_root(args)
+    impact = analyze_diff(diff, root=root) if mode != "diff" else None
+    filename = f"PR {args.pr_url}"
+
+    result = review_mode(
+        mode=mode,
+        diff=diff,
+        root=root,
+        filename=filename,
+        code="",
+        impact=impact,
+        api_key=args.api_key,
+        base_url=args.base_url,
+        model=args.model,
+        timeout=args.timeout,
+    )
+    _print_result(result, source, args.format)
     chunks = int((result.usage or {}).get("chunks") or 1)
     if chunks > 1:
         suffix = " (some context trimmed)" if result.truncated else ""
@@ -424,6 +469,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--root", help="Project root for impact analysis (default: git top level)")
     _add_common_options(p_diff)
     p_diff.set_defaults(func=cmd_diff)
+
+    p_review_pr = sub.add_parser("review-pr", help="Review a GitHub pull request by URL")
+    p_review_pr.add_argument("pr_url", help="GitHub PR URL, e.g. https://github.com/owner/repo/pull/123")
+    p_review_pr.add_argument(
+        "--mode",
+        choices=["diff", "smart", "full"],
+        default="smart",
+        help="Context strategy (default: smart)",
+    )
+    p_review_pr.add_argument("--root", help="Project root for impact analysis (default: git top level)")
+    _add_common_options(p_review_pr)
+    p_review_pr.set_defaults(func=cmd_review_pr)
 
     p_impact = sub.add_parser("impact", help="Show changed functions and their callers without calling the API")
     p_impact.add_argument("--staged", action="store_true", help="Analyze staged changes only")

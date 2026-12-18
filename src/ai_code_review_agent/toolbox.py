@@ -10,8 +10,11 @@ without a second code path.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from .git_utils import GitError, get_diff, get_head_state, get_working_diff
 from .impact import Impact, analyze_diff, estimate_tokens, impact_context
@@ -37,6 +40,44 @@ def _resolve_root(root: str | None) -> str:
     if not resolved.is_dir():
         raise ValueError(f"Project root not found: {root}")
     return str(resolved)
+
+
+_PR_URL_RE = re.compile(
+    r"^https://github\.com/(?P<owner>[^/\s]+)/(?P<repo>[^/\s]+)/pull/(?P<num>\d+)(?:[/?#].*)?$"
+)
+
+
+def _github_pr_diff_url(value: str) -> str | None:
+    match = _PR_URL_RE.match(value.strip())
+    if not match:
+        if value.strip().startswith("https://github.com/") and "/pull/" in value:
+            # Accept .diff/.patch URLs as-is.
+            clean = value.strip()
+            if clean.endswith(".diff") or clean.endswith(".patch"):
+                return clean
+        return None
+    return (
+        f"https://github.com/{match.group('owner')}/{match.group('repo')}"
+        f"/pull/{match.group('num')}.diff"
+    )
+
+
+def fetch_pr_diff(pr_url: str, *, timeout: int = 20) -> tuple[str, str]:
+    """Fetch a GitHub pull request diff as unified diff text."""
+    diff_url = _github_pr_diff_url(pr_url)
+    if not diff_url:
+        raise ValueError("Expected a GitHub pull request URL like https://github.com/owner/repo/pull/123")
+    req = Request(diff_url, headers={"User-Agent": "aicr-review/0.7.0"})
+    try:
+        with urlopen(req, timeout=timeout) as resp:  # noqa: S310 - user-requested GitHub PR URL
+            body = resp.read()
+    except HTTPError as exc:
+        raise ValueError(f"Could not fetch PR diff ({exc.code}): {diff_url}") from exc
+    except URLError as exc:
+        raise ValueError(f"Could not fetch PR diff: {exc.reason}") from exc
+    except OSError as exc:
+        raise ValueError(f"Could not fetch PR diff: {exc}") from exc
+    return body.decode("utf-8", errors="replace"), diff_url
 
 
 def build_impact_payload(
