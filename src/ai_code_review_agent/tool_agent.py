@@ -23,6 +23,8 @@ AGENT_SYSTEM_PROMPT = """\
 You are an agentic Python code reviewer. You have tools; use them instead of guessing.
 
 - Call load_diff when the user names a .diff/.patch file or asks about "the current changes".
+- If load_diff reports too_large, do not paste it; call analyze_impact or review_diff
+  with base='<ref>' or diff_file='<path>' so the server loads and chunks it.
 - Call analyze_impact to see the changed functions and the project functions that call them.
 - Call read_file to inspect a caller the analysis points at, using its line numbers.
 - Call review_diff with mode="smart" to review the patch and the impacted callers.
@@ -51,6 +53,7 @@ def run_tool_agent(
     prompt: str,
     *,
     root: str = ".",
+    base: str = "",
     max_steps: int = MAX_STEPS,
     api_key: str | None = None,
     base_url: str | None = None,
@@ -60,13 +63,20 @@ def run_tool_agent(
     """Run the tool-calling loop and return the answer plus every tool step."""
     if not prompt.strip():
         raise ValueError("Give the agent a prompt to work on.")
-    base = Path(root or ".").expanduser().resolve()
-    if not base.is_dir():
+    project = Path(root or ".").expanduser().resolve()
+    if not project.is_dir():
         raise ValueError(f"Project root not found: {root}")
 
     key, url, chosen_model = _get_config(api_key, base_url, model)
+    system = AGENT_SYSTEM_PROMPT + f"\nProject root: {project}"
+    if base:
+        system += (
+            f"\nReview base ref: {base}. Pass base='{base}' to analyze_impact, "
+            "review_diff or compare_modes so the server loads and chunks the diff. "
+            "Do not copy a large patch through the conversation."
+        )
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": AGENT_SYSTEM_PROMPT + f"\nProject root: {base}"},
+        {"role": "system", "content": system},
         {"role": "user", "content": prompt},
     ]
     tools = tool_schemas()
@@ -109,7 +119,9 @@ def run_tool_agent(
             function = call.get("function") or {}
             name = str(function.get("name") or "")
             arguments = _parse_arguments(function.get("arguments"))
-            arguments.setdefault("root", str(base))
+            arguments.setdefault("root", str(project))
+            if base and name in {"load_diff", "analyze_impact", "review_diff", "compare_modes"}:
+                arguments.setdefault("base", base)
             try:
                 result = dispatch(name, arguments)
                 ok = bool(result.get("ok", True))

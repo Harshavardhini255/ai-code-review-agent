@@ -94,3 +94,15 @@ def get_changed_files(*, staged: bool = False, cwd: str | None = None) -> list[s
         args.append("--staged")
     out = _run_git(args, cwd=cwd)
     return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def get_head_state(cwd: str | None = None) -> dict[str, str]:
+    """Branch, commit and subject for the current HEAD, or an empty dict."""
+    try:
+        return {
+            "branch": _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd).strip(),
+            "commit": _run_git(["rev-parse", "--short", "HEAD"], cwd=cwd).strip(),
+            "subject": _run_git(["log", "-1", "--pretty=%s"], cwd=cwd).strip(),
+        }
+    except GitError:
+        return {}

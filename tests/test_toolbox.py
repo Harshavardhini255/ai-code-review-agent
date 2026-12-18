@@ -1,7 +1,9 @@
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import patch
 
+from ai_code_review_agent.git_utils import DiffResult
 from ai_code_review_agent.toolbox import (
     analyze_impact,
     dispatch,
@@ -63,7 +65,10 @@ def test_load_diff_then_analyze_impact(tmp_path):
     assert impact["ok"] is True
     assert [function["function"] for function in impact["changed"]] == ["display_name"]
     assert [(caller["path"], caller["function"]) for caller in impact["callers"]] == [("caller.py", "greet")]
-    assert "def greet" in impact["callers"][0]["source"]
+    assert impact["callers"][0]["source"] == ""
+
+    with_sources = analyze_impact(loaded["diff"], root=str(base), include_sources=True)
+    assert "def greet" in with_sources["callers"][0]["source"]
 
     via_dispatch = dispatch("analyze_impact", {"diff": loaded["diff"], "root": str(base)})
     assert via_dispatch["smart_prompt_tokens"] >= 1
@@ -120,3 +125,54 @@ def test_mcp_server_lists_and_calls_tools(tmp_path):
     payload = json.loads(result.content[0].text)
     assert payload["changed"][0]["function"] == "display_name"
     assert payload["callers"][0]["function"] == "greet"
+
+
+def test_load_diff_on_clean_tree_suggests_a_base(tmp_path):
+    base = _case(tmp_path)
+    state = {"branch": "main", "commit": "abc1234", "subject": "Last commit"}
+    with patch(
+        "ai_code_review_agent.toolbox.get_working_diff",
+        return_value=DiffResult(diff="", source="working"),
+    ), patch("ai_code_review_agent.toolbox.get_head_state", return_value=state):
+        result = load_diff(root=str(base))
+
+    assert result["empty"] is True
+    assert "HEAD~1" in result["hint"]
+    assert "origin/main" in result["hint"]
+    assert result["head"] == state
+
+
+def test_load_diff_caps_a_large_diff(tmp_path):
+    base = _case(tmp_path)
+    big = "diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n@@ -1 +1 @@\n"
+    big += "+" + ("x" * 40 + "\n") * 800
+    (base / "big.diff").write_text(big, encoding="utf-8")
+
+    result = load_diff("big.diff", root=str(base))
+
+    assert result["too_large"] is True
+    assert result["tokens"] > 6_000
+    assert "diff" not in result
+    assert result["preview"]
+    assert "review_diff" in result["message"]
+
+
+def test_analyze_impact_can_load_a_diff_file(tmp_path):
+    base = _case(tmp_path)
+    result = analyze_impact(root=str(base), diff_file="change.diff")
+    assert result["ok"] is True
+    assert [item["function"] for item in result["changed"]] == ["display_name"]
+    assert result["source"].endswith("change.diff")
+
+
+def test_analyze_impact_can_load_a_git_base(tmp_path):
+    base = _case(tmp_path)
+    with patch(
+        "ai_code_review_agent.toolbox.get_diff",
+        return_value=DiffResult(diff=DIFF, source="HEAD~1...HEAD"),
+    ):
+        result = analyze_impact(base="HEAD~1", root=str(base))
+
+    assert result["ok"] is True
+    assert result["source"] == "HEAD~1...HEAD"
+    assert [item["function"] for item in result["changed"]] == ["display_name"]

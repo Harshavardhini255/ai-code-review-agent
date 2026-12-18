@@ -25,10 +25,13 @@ def test_diff_mode_can_be_disabled():
 
 
 def test_agent_commands_parse():
-    agent = build_parser().parse_args(["agent", "review the current diff"])
+    agent = build_parser().parse_args(
+        ["agent", "review the current diff", "--base", "HEAD~1"]
+    )
     assert agent.func.__name__ == "cmd_agent"
     assert agent.max_steps == 6
     assert agent.root == "."
+    assert agent.base == "HEAD~1"
 
     adk = build_parser().parse_args(["adk", "review the diff"])
     assert adk.func.__name__ == "cmd_adk"

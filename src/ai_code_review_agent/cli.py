@@ -10,10 +10,10 @@ from .git_utils import GitError, get_diff, get_repo_root, get_working_diff
 from .impact import analyze_diff, estimate_tokens, impact_context
 from .modes import (
     MODES,
-    build_context,
     comparison_payload,
     format_comparison,
     full_codebase_context,
+    review_mode,
     run_comparison,
 )
 from .reviewer import ReviewError, ReviewResult, review_code
@@ -154,12 +154,8 @@ def cmd_diff(args: argparse.Namespace) -> int:
         return 0
 
     mode = getattr(args, "mode", "smart")
-    context = None
-    impact = None
-    if mode != "diff":
-        root = _analysis_root(args)
-        impact = analyze_diff(diff_result.diff, root=root)
-        context = build_context(mode, diff=diff_result.diff, root=root, impact=impact)
+    root = _analysis_root(args)
+    impact = analyze_diff(diff_result.diff, root=root) if mode != "diff" else None
 
     # For diff reviews, also include current file contents for changed files when a single path is given.
     code = ""
@@ -170,17 +166,26 @@ def cmd_diff(args: argparse.Namespace) -> int:
         except ReviewError:
             code = ""
 
-    result = review_code(
+    result = review_mode(
+        mode=mode,
+        diff=diff_result.diff,
+        root=root,
         filename=filename,
         code=code,
-        diff=diff_result.diff,
-        context=context,
+        impact=impact,
         api_key=args.api_key,
         base_url=args.base_url,
         model=args.model,
         timeout=args.timeout,
     )
     _print_result(result, filename, args.format)
+    chunks = int((result.usage or {}).get("chunks") or 1)
+    if chunks > 1:
+        suffix = " (some context trimmed)" if result.truncated else ""
+        print(
+            f"\nLarge diff: reviewed in {chunks} chunks to fit the model limit{suffix}.",
+            file=sys.stderr,
+        )
     if mode == "smart" and impact is not None and impact.callers and result.findings:
         print(
             f"\nImpact context: {len(impact.changed)} changed function(s), "
@@ -352,6 +357,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
         payload = run_tool_agent(
             args.prompt,
             root=args.root,
+            base=args.base,
             max_steps=args.max_steps,
             api_key=args.api_key,
             base_url=args.base_url,
@@ -461,6 +467,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent = sub.add_parser("agent", help="Run the tool-calling review agent once")
     p_agent.add_argument("prompt", help="What the agent should review or explain")
     p_agent.add_argument("--root", default=".", help="Project root for the tools (default: .)")
+    p_agent.add_argument("--base", default="", help="Git ref to review, e.g. HEAD~1 or origin/main")
     p_agent.add_argument("--max-steps", type=int, default=6, help="Tool-calling steps before stopping (default: 6)")
     p_agent.add_argument("--model", help="Model name (default: AICR_MODEL or gpt-4o-mini)")
     p_agent.add_argument("--base-url", help="API base URL (default: AICR_BASE_URL or OpenAI)")

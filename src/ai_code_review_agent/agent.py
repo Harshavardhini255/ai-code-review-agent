@@ -34,6 +34,8 @@ You have five tools:
 
 Work in this order:
 1. Call load_diff when the user names a file or asks about "the current changes".
+   If it reports `too_large`, do not paste the patch: call analyze_impact or
+   review_diff with base="<ref>" or diff_file="<path>" instead.
 2. Call analyze_impact to see the blast radius of the patch.
 3. Call review_diff with mode="smart" to review the patch plus the impacted callers.
 4. If the user asks whether a diff-only review would miss something, call compare_modes.
