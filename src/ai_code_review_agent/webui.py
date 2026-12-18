@@ -6,6 +6,7 @@ review pipeline as the CLI. Standard library only, like the rest of the tool.
 
 from __future__ import annotations
 
+import base64
 import hmac
 import html
 import json
@@ -1128,6 +1129,7 @@ def _make_handler(options: dict[str, Any]):
     )
     token = options["token"]
     bind_host = options["bind_host"]
+    web_password = options.get("web_password")
 
     class Handler(BaseHTTPRequestHandler):
         server_version = f"aicr/{__version__}"
@@ -1168,18 +1170,59 @@ def _make_handler(options: dict[str, Any]):
         def _origin_ok(self) -> bool:
             return request_is_local(self.headers.get("Host"), self.headers.get("Origin"), bind_host)
 
+        def _password_ok(self) -> bool:
+            if not web_password:
+                return True
+            header = self.headers.get("Authorization") or ""
+            if not header.startswith("Basic "):
+                return False
+            try:
+                raw = base64.b64decode(header[6:].strip()).decode("utf-8")
+            except Exception:
+                return False
+            # Browser sends "username:password"; accept any username.
+            _, _, supplied = raw.partition(":")
+            return hmac.compare_digest(supplied.encode("utf-8"), str(web_password).encode("utf-8"))
+
+        def _require_password(self) -> bool:
+            if self._password_ok():
+                return True
+            self.close_connection = True
+            body = b'{"ok": false, "error": "Authentication required."}'
+            self.send_response(HTTPStatus.UNAUTHORIZED)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("WWW-Authenticate", 'Basic realm="aicr"')
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+            return False
+
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+            if self.path == "/api/health":
+                # Unauthenticated for platform health checks; returns no secrets.
+                self._send_json(HTTPStatus.OK, {"ok": True, "version": __version__})
+                return
+            if not self._password_ok() and web_password:
+                self._require_password()
+                return
             if not self._origin_ok():
                 self._reject(HTTPStatus.FORBIDDEN, "Cross-site request refused.")
                 return
             if self.path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, page.encode("utf-8"), "text/html; charset=utf-8")
-            elif self.path == "/api/health":
-                self._send_json(HTTPStatus.OK, {"ok": True, "version": __version__})
             else:
                 self._reject(HTTPStatus.NOT_FOUND, "Not found.")
 
         def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+            if not self._password_ok() and web_password:
+                self._require_password()
+                return
             if self.path not in ("/api/review", "/api/impact", "/api/compare"):
                 self._reject(HTTPStatus.NOT_FOUND, "Not found.")
                 return
@@ -1297,6 +1340,7 @@ def serve(
     api_key: str | None = None,
     timeout: int = 60,
     open_browser: bool = False,
+    web_password: str | None = None,
 ) -> None:
     """Run the local web UI until interrupted."""
     try:
@@ -1305,6 +1349,8 @@ def serve(
     except ReviewError:
         model_name = model or os.environ.get("AICR_MODEL") or DEFAULT_MODEL
         has_api_key = False
+
+    web_password = web_password or os.environ.get("AICR_WEB_PASSWORD") or None
 
     options = {
         "model": model,
@@ -1316,6 +1362,7 @@ def serve(
         "bind_host": host,
         "root": str(Path.cwd().resolve()),
         "token": secrets.token_urlsafe(32),
+        "web_password": web_password,
     }
 
     try:
@@ -1329,12 +1376,20 @@ def serve(
 
     print(f"aicr web UI: {url}")
     print("Press Ctrl+C to stop.")
+    if web_password:
+        print("Web password is enabled (AICR_WEB_PASSWORD).")
     if host not in LOOPBACK_HOSTS:
-        print(
-            f"Warning: bound to {host}, so anyone who can reach this port can use your API key. "
-            "Prefer 127.0.0.1.",
-            file=sys.stderr,
-        )
+        if web_password:
+            print(
+                f"Warning: bound to {host}. Password is set, but also keep this behind HTTPS and use a low-limit API key.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Warning: bound to {host} with no web password. Anyone who can reach this port can use your API key. "
+                "Set AICR_WEB_PASSWORD or prefer 127.0.0.1.",
+                file=sys.stderr,
+            )
     if not has_api_key:
         print("Warning: no API key found. Set AICR_API_KEY or add it to .env.", file=sys.stderr)
 
