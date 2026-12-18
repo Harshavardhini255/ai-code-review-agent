@@ -17,7 +17,7 @@ from .modes import (
     run_comparison,
 )
 from .reviewer import ReviewError, ReviewResult, review_code
-from .toolbox import fetch_pr_diff
+from .toolbox import fetch_pr_diff, post_pr_comment
 
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 SEVERITY_ICON = {"high": "[HIGH]", "medium": "[MEDIUM]", "low": "[LOW]"}
@@ -95,6 +95,25 @@ def _format_text(result: ReviewResult, target: str) -> str:
         + ", ".join(f"{k}={counts.get(k, 0)}" for k in ["high", "medium", "low"])
         + f", total={len(findings)}"
     )
+    return "\n".join(lines)
+
+
+def _format_markdown(result: ReviewResult, target: str) -> str:
+    lines = [f"## aicr review: {target}", ""]
+    lines.append(f"Verdict: {result.verdict.replace('_', ' ')}")
+    lines.append("")
+    lines.append(result.summary or "(no summary)")
+    lines.append("")
+    if not result.findings:
+        lines.append("No issues found.")
+        return "\n".join(lines)
+    findings = sorted(result.findings, key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.category))
+    for finding in findings:
+        lines.append(f"- **[{finding.severity.upper()}]** `{finding.location}` - {finding.issue}")
+        if finding.evidence:
+            lines.append(f"  - Evidence: {finding.evidence}")
+        if finding.suggestion:
+            lines.append(f"  - Suggestion: {finding.suggestion}")
     return "\n".join(lines)
 
 
@@ -237,6 +256,12 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             f"{len(impact.callers)} caller(s) from {len(impact.files)} file(s).",
             file=sys.stderr,
         )
+    if getattr(args, "post_comment", False):
+        try:
+            posted = post_pr_comment(args.pr_url, _format_markdown(result, args.pr_url))
+        except ValueError as exc:
+            raise ReviewError(str(exc)) from exc
+        print(f"\nPosted review comment: {posted.get('url') or posted['api_url']}")
     return 1 if result.verdict == "request_changes" else 0
 
 
@@ -479,6 +504,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Context strategy (default: smart)",
     )
     p_review_pr.add_argument("--root", help="Project root for impact analysis (default: git top level)")
+    p_review_pr.add_argument(
+        "--post-comment",
+        action="store_true",
+        help="Post the review as a GitHub PR comment (needs GITHUB_TOKEN or GH_TOKEN)",
+    )
     _add_common_options(p_review_pr)
     p_review_pr.set_defaults(func=cmd_review_pr)
 

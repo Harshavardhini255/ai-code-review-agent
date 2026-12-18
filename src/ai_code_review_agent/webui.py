@@ -16,6 +16,8 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import deque
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +35,10 @@ MAX_CODE_CHARS = 120_000
 MAX_DIFF_CHARS = 400_000
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+DEFAULT_PUBLIC_RATE_PER_MINUTE = 20
+DEFAULT_PUBLIC_DAILY_LIMIT = 100
+HISTORY_LIMIT = 50
+_HISTORY_LOCK = threading.Lock()
 
 
 def _hostname(host_header: str) -> str:
@@ -62,6 +68,84 @@ def request_is_local(host_header: str | None, origin: str | None, bind_host: str
         if not origin_host or origin_host != host:
             return False
     return True
+
+
+class RateLimiter:
+    """Small in-process limiter for public web deployments.
+
+    `per_minute` applies to every review request, including impact analysis.
+    `daily_limit` counts only model calls (review and compare), which are the
+    requests that spend API tokens. Limits of 0 mean unlimited.
+    """
+
+    def __init__(self, *, per_minute: int = 0, daily_limit: int = 0) -> None:
+        self.per_minute = max(0, per_minute)
+        self.daily_limit = max(0, daily_limit)
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+        self._day = datetime.now(timezone.utc).date().isoformat()
+        self._daily_count = 0
+
+    def allow(self, client: str, *, billable: bool = True) -> tuple[bool, str]:
+        now = time.monotonic()
+        day = datetime.now(timezone.utc).date().isoformat()
+        with self._lock:
+            if day != self._day:
+                self._day = day
+                self._daily_count = 0
+            if self.daily_limit and billable and self._daily_count >= self.daily_limit:
+                return False, "Daily review limit reached. Try again tomorrow."
+            if self.per_minute:
+                hits = self._hits.setdefault(client, deque())
+                cutoff = now - 60
+                while hits and hits[0] < cutoff:
+                    hits.popleft()
+                if len(hits) >= self.per_minute:
+                    return False, "Too many requests. Try again shortly."
+                hits.append(now)
+            if billable:
+                self._daily_count += 1
+            return True, ""
+
+
+def append_history(path: str | None, entry: dict[str, Any]) -> None:
+    """Append one privacy-safe review record to a JSONL history file."""
+    if not path:
+        return
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with _HISTORY_LOCK:
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+
+
+def read_history(path: str | None, *, limit: int = HISTORY_LIMIT) -> list[dict[str, Any]]:
+    """Return the newest history records, oldest first."""
+    if not path:
+        return []
+    target = Path(path).expanduser()
+    if not target.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    with _HISTORY_LOCK:
+        raw = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    for line in raw[-limit:]:
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            entries.append(item)
+    return entries
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
 
 PAGE = r"""<!doctype html>
 <html lang="en">
@@ -114,6 +198,11 @@ PAGE = r"""<!doctype html>
   }
   .wordmark span { color: var(--muted); font-weight: 400; }
   .server { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+  .header-right { display: flex; align-items: center; gap: 14px; }
+  .header-right button { font-size: 11.5px; }
+  .history-item { border-top: 1px solid var(--rule); padding: 8px 0; }
+  .history-item:first-child { border-top: 0; }
+  .history-item .meta { font-family: var(--mono); font-size: 11px; color: var(--muted); }
   .notice {
     padding: 7px 20px;
     border-bottom: 1px solid var(--rule);
@@ -370,7 +459,10 @@ PAGE = r"""<!doctype html>
 <body>
 <header>
   <div class="wordmark">aicr <span>/ code review</span></div>
-  <div class="server">__MODEL__ · v__VERSION__ · localhost</div>
+  <div class="header-right">
+    <div class="server">__MODEL__ · v__VERSION__ · localhost</div>
+    <button id="history" class="plain" type="button">history</button>
+  </div>
 </header>
 __NOTICE__
 <main>
@@ -434,6 +526,7 @@ __NOTICE__
       <table id="compare-table" class="cmp"></table>
       <p class="totals">caller bug = a finding located in a caller file, which is never part of the diff.</p>
     </div>
+    <div id="history-view" class="hidden"></div>
   </section>
 </main>
 <footer>Runs on your machine. The API key stays in the server process.</footer>
@@ -536,7 +629,7 @@ __NOTICE__
   }
 
   function hidePanels() {
-    ["empty", "report", "impact", "compare", "error"].forEach((id) => $(id).classList.add("hidden"));
+    ["empty", "report", "impact", "compare", "history-view", "error"].forEach((id) => $(id).classList.add("hidden"));
   }
 
   function showError(message) {
@@ -725,6 +818,7 @@ __NOTICE__
     $("error").classList.add("hidden");
     $("impact").classList.add("hidden");
     $("compare").classList.add("hidden");
+    $("history-view").classList.add("hidden");
     $("report").classList.remove("hidden");
 
     const verdict = $("verdict");
@@ -854,6 +948,45 @@ __NOTICE__
     table.appendChild(body);
   }
 
+  function renderHistory(data) {
+    hidePanels();
+    const view = $("history-view");
+    view.replaceChildren();
+    view.appendChild(el("p", "totals", data.enabled ? "recent reviews" : "history is not enabled on this server"));
+    const entries = data.entries || [];
+    if (!entries.length) {
+      view.appendChild(el("p", "summary", data.enabled
+        ? "No reviews recorded yet."
+        : "Set AICR_HISTORY_FILE when starting the server to enable it."));
+      view.classList.remove("hidden");
+      return;
+    }
+    entries.slice().reverse().forEach((item) => {
+      const row = el("div", "history-item");
+      const meta = [
+        String(item.mode || "review"),
+        String(item.verdict || "review"),
+        String(item.filename || "untitled"),
+        String(item.ts || "")
+      ].join(" · ");
+      row.appendChild(el("div", "meta", meta));
+      row.appendChild(el("p", "summary", item.summary || "(no summary)"));
+      view.appendChild(row);
+    });
+    view.classList.remove("hidden");
+  }
+
+  async function loadHistory() {
+    try {
+      const res = await fetch("/api/history", { headers: { "X-AICR-Token": TOKEN } });
+      const data = await res.json().catch(() => ({ ok: false, error: "Server returned HTTP " + res.status + "." }));
+      if (!data.ok) throw new Error(data.error || ("HTTP " + res.status));
+      renderHistory(data);
+    } catch (err) {
+      showError(err.message);
+    }
+  }
+
   async function postJson(path, body) {
     const res = await fetch(path, {
       method: "POST",
@@ -950,6 +1083,7 @@ __NOTICE__
     $("report").classList.add("hidden");
     $("impact").classList.add("hidden");
     $("compare").classList.add("hidden");
+    $("history-view").classList.add("hidden");
     $("empty").classList.remove("hidden");
     updateCount();
     text.focus();
@@ -972,6 +1106,7 @@ __NOTICE__
   run.addEventListener("click", submit);
   $("run-impact").addEventListener("click", submitImpact);
   $("run-compare").addEventListener("click", submitCompare);
+  $("history").addEventListener("click", loadHistory);
   text.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
@@ -1130,6 +1265,8 @@ def _make_handler(options: dict[str, Any]):
     token = options["token"]
     bind_host = options["bind_host"]
     web_password = options.get("web_password")
+    rate_limiter: RateLimiter = options["rate_limiter"]
+    history_file = options.get("history_file")
 
     class Handler(BaseHTTPRequestHandler):
         server_version = f"aicr/{__version__}"
@@ -1169,6 +1306,33 @@ def _make_handler(options: dict[str, Any]):
 
         def _origin_ok(self) -> bool:
             return request_is_local(self.headers.get("Host"), self.headers.get("Origin"), bind_host)
+
+        def _client_ip(self) -> str:
+            # Render and other PaaS proxies send the original client here.
+            forwarded = self.headers.get("X-Forwarded-For") or ""
+            if forwarded:
+                return forwarded.split(",", 1)[0].strip() or "unknown"
+            return self.client_address[0] if self.client_address else "unknown"
+
+        def _rate_limit_ok(self, *, billable: bool) -> bool:
+            allowed, message = rate_limiter.allow(self._client_ip(), billable=billable)
+            if allowed:
+                return True
+            self.close_connection = True
+            body = json.dumps({"ok": False, "error": message}).encode("utf-8")
+            self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Retry-After", "60")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+            return False
 
         def _password_ok(self) -> bool:
             if not web_password:
@@ -1214,6 +1378,16 @@ def _make_handler(options: dict[str, Any]):
             if not self._origin_ok():
                 self._reject(HTTPStatus.FORBIDDEN, "Cross-site request refused.")
                 return
+            if self.path == "/api/history":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "enabled": bool(history_file),
+                        "entries": read_history(history_file),
+                    },
+                )
+                return
             if self.path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, page.encode("utf-8"), "text/html; charset=utf-8")
             else:
@@ -1237,6 +1411,8 @@ def _make_handler(options: dict[str, Any]):
             supplied = self.headers.get("X-AICR-Token") or ""
             if not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
                 self._reject(HTTPStatus.FORBIDDEN, "Missing or invalid session token.")
+                return
+            if not self._rate_limit_ok(billable=self.path != "/api/impact"):
                 return
 
             try:
@@ -1302,10 +1478,19 @@ def _make_handler(options: dict[str, Any]):
                 except Exception as exc:  # pragma: no cover - defensive
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"Comparison failed: {exc}"})
                     return
-                self._send_json(
-                    HTTPStatus.OK,
-                    build_compare_payload(impact, rows, model=options["model_name"]),
+                response = build_compare_payload(impact, rows, model=options["model_name"])
+                append_history(
+                    history_file,
+                    {
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "mode": "compare",
+                        "filename": fields["filename"],
+                        "verdict": "comparison",
+                        "summary": f"Compared {len(rows)} modes across {len(impact.changed)} changed functions.",
+                        "totals": {"models": len(rows)},
+                    },
                 )
+                self._send_json(HTTPStatus.OK, response)
                 return
 
             try:
@@ -1326,7 +1511,20 @@ def _make_handler(options: dict[str, Any]):
                 return
 
             elapsed_ms = int((time.monotonic() - started) * 1000)
-            self._send_json(HTTPStatus.OK, build_report(result, elapsed_ms))
+            report = build_report(result, elapsed_ms)
+            append_history(
+                history_file,
+                {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "mode": "diff" if fields["diff"] else "code",
+                    "filename": fields["filename"],
+                    "verdict": result.verdict,
+                    "summary": result.summary,
+                    "totals": report["totals"],
+                    "elapsed_ms": elapsed_ms,
+                },
+            )
+            self._send_json(HTTPStatus.OK, report)
 
     return Handler
 
@@ -1351,6 +1549,16 @@ def serve(
         has_api_key = False
 
     web_password = web_password or os.environ.get("AICR_WEB_PASSWORD") or None
+    public = host not in LOOPBACK_HOSTS
+    rate_per_minute = _env_int(
+        "AICR_WEB_RATE_PER_MINUTE",
+        DEFAULT_PUBLIC_RATE_PER_MINUTE if public else 0,
+    )
+    daily_limit = _env_int(
+        "AICR_WEB_DAILY_LIMIT",
+        DEFAULT_PUBLIC_DAILY_LIMIT if public else 0,
+    )
+    history_file = os.environ.get("AICR_HISTORY_FILE") or None
 
     options = {
         "model": model,
@@ -1363,6 +1571,8 @@ def serve(
         "root": str(Path.cwd().resolve()),
         "token": secrets.token_urlsafe(32),
         "web_password": web_password,
+        "rate_limiter": RateLimiter(per_minute=rate_per_minute, daily_limit=daily_limit),
+        "history_file": history_file,
     }
 
     try:
@@ -1378,6 +1588,10 @@ def serve(
     print("Press Ctrl+C to stop.")
     if web_password:
         print("Web password is enabled (AICR_WEB_PASSWORD).")
+    if rate_per_minute or daily_limit:
+        print(f"Rate limits: {rate_per_minute or 'off'}/min per client, {daily_limit or 'off'} model calls/day.")
+    if history_file:
+        print(f"Review history: {history_file}")
     if host not in LOOPBACK_HOSTS:
         if web_password:
             print(

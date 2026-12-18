@@ -1,14 +1,17 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
 from ai_code_review_agent.git_utils import DiffResult
 from ai_code_review_agent.toolbox import (
+    _github_pr_api_url,
     _github_pr_diff_url,
     analyze_impact,
     dispatch,
     load_diff,
+    post_pr_comment,
     read_file,
     tool_schemas,
 )
@@ -54,6 +57,50 @@ def test_github_pr_url_maps_to_diff_url():
         "https://github.com/owner/repo/pull/17.diff"
     )
     assert _github_pr_diff_url("https://example.com/owner/repo/pull/17") is None
+
+
+def test_github_pr_url_maps_to_comment_api_url():
+    assert _github_pr_api_url("https://github.com/owner/repo/pull/17") == (
+        "https://api.github.com/repos/owner/repo/issues/17/comments"
+    )
+    assert _github_pr_api_url("https://example.com/owner/repo/pull/17") is None
+
+
+def test_post_pr_comment_builds_authenticated_request():
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"html_url": "https://github.com/owner/repo/pull/17#issuecomment-1", "id": 1}'
+
+    with patch("ai_code_review_agent.toolbox.urlopen", return_value=Response()) as mocked:
+        result = post_pr_comment(
+            "https://github.com/owner/repo/pull/17",
+            "review body",
+            token="dummy-token",
+        )
+
+    assert result["ok"] is True
+    assert result["id"] == 1
+    assert result["url"].endswith("#issuecomment-1")
+    request = mocked.call_args.args[0]
+    assert request.full_url == "https://api.github.com/repos/owner/repo/issues/17/comments"
+    assert request.headers["Authorization"] == "Bearer dummy-token"
+    assert json.loads(request.data.decode("utf-8")) == {"body": "review body"}
+
+
+def test_post_pr_comment_requires_a_token():
+    with patch.dict(os.environ, {}, clear=True):
+        try:
+            post_pr_comment("https://github.com/owner/repo/pull/17", "review body")
+        except ValueError as exc:
+            assert "GITHUB_TOKEN" in str(exc)
+        else:
+            raise AssertionError("expected ValueError for a missing token")
 
 
 def test_unknown_tool_is_rejected():

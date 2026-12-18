@@ -5,8 +5,11 @@ from ai_code_review_agent.impact import analyze_diff
 from ai_code_review_agent.reviewer import ReviewResult
 from ai_code_review_agent.webui import (
     MAX_CODE_CHARS,
+    RateLimiter,
+    append_history,
     build_impact_payload,
     build_report,
+    read_history,
     render_page,
     request_is_local,
     validate_compare_payload,
@@ -30,6 +33,8 @@ def test_render_page_fills_placeholders():
     assert 'id="copy"' in page
     assert 'id="run-impact"' in page
     assert 'id="run-compare"' in page
+    assert 'id="history"' in page
+    assert 'id="history-view"' in page
     assert 'id="root"' in page
     assert "No API key configured" not in page
 
@@ -174,3 +179,32 @@ def test_build_impact_payload_lists_the_caller(tmp_path):
     assert payload["smart_prompt_tokens"] > payload["diff_tokens"]
     assert payload["full_prompt_tokens"] > payload["diff_tokens"]
     assert payload["context_chars"] > 0
+
+
+def test_rate_limiter_blocks_repeated_clients():
+    limiter = RateLimiter(per_minute=1)
+    assert limiter.allow("10.0.0.1")[0] is True
+    allowed, message = limiter.allow("10.0.0.1")
+    assert allowed is False
+    assert "Too many" in message
+    assert limiter.allow("10.0.0.2")[0] is True
+
+
+def test_rate_limiter_daily_cap_only_counts_model_calls():
+    limiter = RateLimiter(daily_limit=1)
+    assert limiter.allow("a", billable=True)[0] is True
+    assert limiter.allow("b", billable=True)[0] is False
+    assert limiter.allow("b", billable=False)[0] is True
+
+
+def test_history_round_trip_and_bad_lines(tmp_path):
+    path = tmp_path / "history" / "reviews.jsonl"
+    append_history(str(path), {"ts": "2026-01-01T00:00:00Z", "verdict": "comment", "summary": "one"})
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("not json\n")
+    append_history(str(path), {"ts": "2026-01-02T00:00:00Z", "verdict": "approve", "summary": "two"})
+
+    entries = read_history(str(path))
+    assert len(entries) == 2
+    assert [entry["summary"] for entry in entries] == ["one", "two"]
+    assert read_history(None) == []
