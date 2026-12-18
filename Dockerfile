@@ -20,4 +20,7 @@ USER aicr
 WORKDIR /work
 
 ENTRYPOINT ["aicr"]
-CMD ["--help"]
+
+# Web deployments (Render, Fly, etc.) can run the image with no extra command.
+# CLI users can still override it, e.g. `docker run ... aicr review app.py`.
+CMD ["serve", "--host", "0.0.0.0", "--port", "10000"]
