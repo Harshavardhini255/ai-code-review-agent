@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: aicr-review
+    runtime: python
+    plan: free
+    buildCommand: pip install .
+    startCommand: aicr serve --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: AICR_API_KEY
+        sync: false
+      - key: AICR_WEB_PASSWORD
+        sync: false
+      - key: AICR_MODEL
+        value: openai/gpt-oss-120b
+      - key: AICR_BASE_URL
+        value: https://api.groq.com/openai/v1
