@@ -182,7 +182,7 @@ Docker (no Python needed):
 
 ```powershell
 docker run --rm -e AICR_API_KEY=your_key -v "${PWD}:/work" -w /work `
-  ghcr.io/harshavardhini255/ai-code-review-agent review app.py
+  ghcr.io/harshavardhini255/ai-code-review-agent aicr review app.py
 ```
 
 > On Windows, if an Application Control policy blocks the generated `aicr.exe`, use
