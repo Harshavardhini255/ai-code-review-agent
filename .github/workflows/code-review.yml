@@ -54,3 +54,18 @@ jobs:
 
           # Report-only: a review with findings is not a CI failure.
           exit 0
+
+      - name: Post review as PR comment
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          {
+            echo "### AI code review"
+            echo ""
+            echo '```text'
+            cat review.txt
+            echo '```'
+          } > comment.md
+          gh pr comment "$PR_URL" --body-file comment.md

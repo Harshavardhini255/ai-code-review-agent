@@ -260,9 +260,10 @@ Large diffs are split by file (then by hunk) into chunks that fit the prompt bud
 ```powershell
 python -m ai_code_review_agent review-pr https://github.com/owner/repo/pull/123
 python -m ai_code_review_agent review-pr https://github.com/owner/repo/pull/123 --mode diff
+python -m ai_code_review_agent review-pr https://github.com/owner/repo/pull/123 --post-comment
 ```
 
-It fetches the PR's `.diff`, then runs the same impact-aware review pipeline. Use `--root` to point at a local checkout so the call graph can find callers; without it the current folder is used.
+It fetches the PR's `.diff`, then runs the same impact-aware review pipeline. Use `--root` to point at a local checkout so the call graph can find callers; without it the current folder is used. `--post-comment` needs `GITHUB_TOKEN` or `GH_TOKEN` with permission to comment on that repo. The `review` GitHub Action also posts its report to the PR automatically.
 
 ### Impact-aware reviews
 
@@ -353,6 +354,17 @@ aicr serve --port 9000        # different port
 aicr serve --host 0.0.0.0     # expose on the network - see the warning
 aicr serve --model openai/gpt-oss-120b
 ```
+
+Public deployments can set:
+
+| Variable | Purpose |
+| --- | --- |
+| `AICR_WEB_PASSWORD` | Basic-auth gate for the page and API. `/api/health` stays public. |
+| `AICR_WEB_RATE_PER_MINUTE` | Per-client request limit. Defaults to `20` when bound to a non-loopback host, `0` locally. |
+| `AICR_WEB_DAILY_LIMIT` | Daily model-call cap for review and compare. Defaults to `100` on public hosts, `0` locally. |
+| `AICR_HISTORY_FILE` | Optional JSONL file for review history. Enables the **history** button and `/api/history`. |
+
+The history stores verdict, summary, counts and timestamp only. It never stores the submitted code or diff.
 
 From Docker:
 

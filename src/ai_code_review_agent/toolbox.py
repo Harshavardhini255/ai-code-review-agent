@@ -9,6 +9,7 @@ without a second code path.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from . import __version__
 from .git_utils import GitError, get_diff, get_head_state, get_working_diff
 from .impact import Impact, analyze_diff, estimate_tokens, impact_context
 from .modes import (
@@ -62,12 +64,22 @@ def _github_pr_diff_url(value: str) -> str | None:
     )
 
 
+def _github_pr_api_url(value: str) -> str | None:
+    match = _PR_URL_RE.match(value.strip())
+    if not match:
+        return None
+    return (
+        f"https://api.github.com/repos/{match.group('owner')}/{match.group('repo')}"
+        f"/issues/{match.group('num')}/comments"
+    )
+
+
 def fetch_pr_diff(pr_url: str, *, timeout: int = 20) -> tuple[str, str]:
     """Fetch a GitHub pull request diff as unified diff text."""
     diff_url = _github_pr_diff_url(pr_url)
     if not diff_url:
         raise ValueError("Expected a GitHub pull request URL like https://github.com/owner/repo/pull/123")
-    req = Request(diff_url, headers={"User-Agent": "aicr-review/0.7.0"})
+    req = Request(diff_url, headers={"User-Agent": f"aicr-review/{__version__}"})
     try:
         with urlopen(req, timeout=timeout) as resp:  # noqa: S310 - user-requested GitHub PR URL
             body = resp.read()
@@ -78,6 +90,61 @@ def fetch_pr_diff(pr_url: str, *, timeout: int = 20) -> tuple[str, str]:
     except OSError as exc:
         raise ValueError(f"Could not fetch PR diff: {exc}") from exc
     return body.decode("utf-8", errors="replace"), diff_url
+
+
+def post_pr_comment(
+    pr_url: str,
+    body: str,
+    *,
+    token: str | None = None,
+    timeout: int = 20,
+) -> dict[str, Any]:
+    """Post a review comment to a GitHub pull request.
+
+    The token is read from GITHUB_TOKEN or GH_TOKEN when not supplied. In GitHub
+    Actions, pass the built-in ``secrets.GITHUB_TOKEN`` as GITHUB_TOKEN.
+    """
+    api_url = _github_pr_api_url(pr_url)
+    if not api_url:
+        raise ValueError("Expected a GitHub pull request URL like https://github.com/owner/repo/pull/123")
+    if not body.strip():
+        raise ValueError("Comment body must not be empty.")
+    token = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+    if not token:
+        raise ValueError("Set GITHUB_TOKEN (or GH_TOKEN) to post a pull request comment.")
+
+    req = Request(
+        api_url,
+        data=json.dumps({"body": body}).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": f"aicr-review/{__version__}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urlopen(req, timeout=timeout) as resp:  # noqa: S310 - trusted api.github.com URL
+            raw = resp.read().decode("utf-8", errors="replace")
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise ValueError(f"Could not post PR comment ({exc.code}): {detail}") from exc
+    except URLError as exc:
+        raise ValueError(f"Could not post PR comment: {exc.reason}") from exc
+    except OSError as exc:
+        raise ValueError(f"Could not post PR comment: {exc}") from exc
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        data = {}
+    return {
+        "ok": True,
+        "api_url": api_url,
+        "url": data.get("html_url", "") if isinstance(data, dict) else "",
+        "id": data.get("id") if isinstance(data, dict) else None,
+    }
 
 
 def build_impact_payload(
