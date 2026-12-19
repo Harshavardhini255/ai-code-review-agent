@@ -24,7 +24,7 @@ from .budget import (
     trim_to_tokens,
 )
 from .impact import Impact, analyze_diff, estimate_tokens, impact_context, iter_python_files
-from .reviewer import ReviewError, ReviewResult, _get_config, review_code
+from .reviewer import ReviewError, ReviewResult, _get_config, dedupe_findings, review_code
 
 MODES = ("diff", "full", "smart")
 FULL_BUDGET = 180_000
@@ -72,16 +72,10 @@ def build_context(
 
 
 def merge_results(results: list[ReviewResult], *, chunks: int, truncated: bool) -> ReviewResult:
-    """Combine per-chunk reviews, dropping duplicate findings."""
-    findings = []
-    seen: set[tuple[str, str]] = set()
-    for result in results:
-        for finding in result.findings:
-            key = (finding.location.strip().lower(), finding.issue.strip().lower())
-            if key in seen:
-                continue
-            seen.add(key)
-            findings.append(finding)
+    """Combine per-chunk reviews, dropping duplicate root causes."""
+    findings = dedupe_findings(
+        [finding for result in results for finding in result.findings]
+    )
 
     summaries: list[str] = []
     for result in results:
@@ -120,6 +114,7 @@ def merge_results(results: list[ReviewResult], *, chunks: int, truncated: bool) 
                 "issue": finding.issue,
                 "evidence": finding.evidence,
                 "suggestion": finding.suggestion,
+                "corrected_code": finding.corrected_code,
             }
             for finding in findings
         ],
