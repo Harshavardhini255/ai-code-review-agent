@@ -687,6 +687,12 @@ __NOTICE__
         lines.push("");
         lines.push("**Fix:** " + finding.suggestion);
       }
+      if (finding.corrected_code) {
+        lines.push("");
+        lines.push("```python");
+        lines.push(finding.corrected_code);
+        lines.push("```");
+      }
       lines.push("");
     });
     return lines.join("\n").trimEnd() + "\n";
@@ -752,6 +758,14 @@ __NOTICE__
         p.appendChild(el("b", null, "Fix: "));
         p.appendChild(document.createTextNode(finding.suggestion));
         card.appendChild(p);
+      }
+      if (finding.corrected_code) {
+        const p = el("p", "fix");
+        p.appendChild(el("b", null, "Corrected code:"));
+        card.appendChild(p);
+        const pre = el("pre");
+        pre.textContent = finding.corrected_code;
+        card.appendChild(pre);
       }
       list.appendChild(card);
     });

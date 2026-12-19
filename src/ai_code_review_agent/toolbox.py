@@ -457,6 +457,7 @@ def review_diff(
                 "issue": finding.issue,
                 "evidence": finding.evidence,
                 "suggestion": finding.suggestion,
+                "corrected_code": finding.corrected_code,
             }
             for finding in result.findings
         ],

@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Any
 
 from .impact import estimate_tokens
@@ -46,6 +47,7 @@ class Finding:
     issue: str
     evidence: str
     suggestion: str
+    corrected_code: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Finding":
@@ -56,7 +58,82 @@ class Finding:
             issue=str(data.get("issue", "")).strip(),
             evidence=str(data.get("evidence", "")).strip(),
             suggestion=str(data.get("suggestion", "")).strip(),
+            corrected_code=str(data.get("corrected_code", "")).strip(),
         )
+
+
+_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
+_ISSUE_FILLER = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "causes", "cause",
+    "code", "could", "does", "for", "from", "has", "have", "if", "in", "is",
+    "it", "its", "may", "missing", "not", "of", "on", "or", "should", "that",
+    "the", "then", "this", "to", "when", "which", "will", "with",
+}
+
+
+def _normalize_issue(value: str) -> str:
+    text = value.lower().replace("`", " ")
+    text = re.sub(r"[^a-z0-9_]+", " ", text)
+    return " ".join(token for token in text.split() if token not in _ISSUE_FILLER)
+
+
+def _location_file(value: str) -> str:
+    text = value.strip().lower().replace("\\", "/")
+    return re.sub(r":\d+(?:-\d+)?$", "", text).strip()
+
+
+def _issue_tokens(value: str) -> set[str]:
+    return set(_normalize_issue(value).split())
+
+
+def _same_root_cause(first: Finding, second: Finding) -> bool:
+    first_issue = _normalize_issue(first.issue)
+    second_issue = _normalize_issue(second.issue)
+    first_location = first.location.strip().lower()
+    second_location = second.location.strip().lower()
+
+    if first_location == second_location and first_issue == second_issue:
+        return True
+    if not first_issue or not second_issue:
+        return False
+
+    if first_location == second_location:
+        if SequenceMatcher(None, first_issue, second_issue).ratio() >= 0.8:
+            return True
+
+    first_file = _location_file(first.location)
+    second_file = _location_file(second.location)
+    same_category = first.category.strip().lower() == second.category.strip().lower()
+    if not first_file or first_file != second_file or not same_category:
+        return False
+
+    if first_issue == second_issue:
+        return True
+    if SequenceMatcher(None, first_issue, second_issue).ratio() >= 0.86:
+        return True
+    first_tokens = _issue_tokens(first.issue)
+    second_tokens = _issue_tokens(second.issue)
+    if first_tokens and second_tokens:
+        overlap = len(first_tokens & second_tokens) / len(first_tokens | second_tokens)
+        return overlap >= 0.8
+    return False
+
+
+def dedupe_findings(findings: list[Finding]) -> list[Finding]:
+    """Drop repeated reports of the same root cause, keeping the highest severity."""
+    kept: list[Finding] = []
+    for finding in findings:
+        duplicate_at = next(
+            (index for index, existing in enumerate(kept) if _same_root_cause(existing, finding)),
+            None,
+        )
+        if duplicate_at is None:
+            kept.append(finding)
+            continue
+        existing = kept[duplicate_at]
+        if _SEVERITY_RANK.get(finding.severity, 9) < _SEVERITY_RANK.get(existing.severity, 9):
+            kept[duplicate_at] = finding
+    return kept
 
 
 @dataclass
@@ -71,12 +148,27 @@ class ReviewResult:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ReviewResult":
-        findings = [Finding.from_dict(f) for f in data.get("findings", []) if isinstance(f, dict)]
+        findings = dedupe_findings(
+            [Finding.from_dict(f) for f in data.get("findings", []) if isinstance(f, dict)]
+        )
+        raw = dict(data)
+        raw["findings"] = [
+            {
+                "severity": finding.severity,
+                "category": finding.category,
+                "location": finding.location,
+                "issue": finding.issue,
+                "evidence": finding.evidence,
+                "suggestion": finding.suggestion,
+                "corrected_code": finding.corrected_code,
+            }
+            for finding in findings
+        ]
         return cls(
             summary=str(data.get("summary", "")).strip(),
             findings=findings,
             verdict=str(data.get("verdict", "comment")).strip().lower(),
-            raw=data,
+            raw=raw,
         )
 
 

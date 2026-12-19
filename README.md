@@ -18,6 +18,10 @@ It checks for:
 - Weak authentication or authorization
 - Unsafe input handling and missing validation
 - Sensitive data exposure (secrets/PII leaks, plaintext secrets)
+- Performance problems with a concrete cost (nested scans, repeated work in loops, N+1 queries, unnecessary copies)
+- Resource management leaks (files, database connections, cursors, and sockets without cleanup)
+
+Repeated reports of the same root cause are collapsed into one finding, keeping the highest severity.
 
 ## How it works
 

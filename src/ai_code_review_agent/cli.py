@@ -86,6 +86,10 @@ def _format_text(result: ReviewResult, target: str) -> str:
             lines.append(f"   Evidence: {f.evidence}")
         if f.suggestion:
             lines.append(f"   Suggestion: {f.suggestion}")
+        if f.corrected_code:
+            lines.append("   Corrected code:")
+            for code_line in f.corrected_code.splitlines():
+                lines.append(f"     {code_line}")
     lines.append("-" * 72)
     counts = {"high": 0, "medium": 0, "low": 0}
     for f in findings:
@@ -114,6 +118,12 @@ def _format_markdown(result: ReviewResult, target: str) -> str:
             lines.append(f"  - Evidence: {finding.evidence}")
         if finding.suggestion:
             lines.append(f"  - Suggestion: {finding.suggestion}")
+        if finding.corrected_code:
+            lines.append("  - Corrected code:")
+            lines.append("    ```python")
+            for code_line in finding.corrected_code.splitlines():
+                lines.append(f"    {code_line}")
+            lines.append("    ```")
     return "\n".join(lines)
 
 

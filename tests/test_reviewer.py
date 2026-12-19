@@ -1,7 +1,13 @@
 import json
 
-from ai_code_review_agent.prompts import build_user_prompt
-from ai_code_review_agent.reviewer import ReviewResult, _extract_json, suggested_delay
+from ai_code_review_agent.prompts import SYSTEM_PROMPT, build_user_prompt
+from ai_code_review_agent.reviewer import (
+    Finding,
+    ReviewResult,
+    _extract_json,
+    dedupe_findings,
+    suggested_delay,
+)
 
 
 def test_build_user_prompt_includes_code_and_diff():
@@ -16,6 +22,18 @@ def test_build_user_prompt_includes_code_and_diff():
     assert "## Current code" in prompt
     assert "## Additional context" in prompt
     assert "print('hi')" in prompt
+
+
+def test_system_prompt_covers_full_review_rubric():
+    assert "senior AI code review engineer" in SYSTEM_PROMPT
+    assert "Bug detection" in SYSTEM_PROMPT
+    assert "Security analysis" in SYSTEM_PROMPT
+    assert "Performance analysis" in SYSTEM_PROMPT
+    assert "Resource management" in SYSTEM_PROMPT
+    assert "Code quality" in SYSTEM_PROMPT
+    assert "high: critical security" in SYSTEM_PROMPT
+    assert "Report each root cause once" in SYSTEM_PROMPT
+    assert "corrected_code" in SYSTEM_PROMPT
 
 
 def test_extract_json_plain():
@@ -71,6 +89,28 @@ def test_review_result_from_dict():
     assert result.findings[0].location == "app.py:10"
 
 
+def test_review_result_keeps_corrected_code():
+    result = ReviewResult.from_dict(
+        {
+            "summary": "Leaked file handle.",
+            "verdict": "request_changes",
+            "findings": [
+                {
+                    "severity": "high",
+                    "category": "resource",
+                    "location": "app.py:3",
+                    "issue": "File is never closed.",
+                    "evidence": "f = open(path)",
+                    "suggestion": "Use a with block.",
+                    "corrected_code": "with open(path) as f:\n    return f.read()",
+                }
+            ],
+        }
+    )
+    assert result.findings[0].corrected_code.startswith("with open")
+    assert result.raw["findings"][0]["corrected_code"].startswith("with open")
+
+
 def test_format_text_contains_key_fields():
     result = ReviewResult.from_dict(
         {
@@ -97,3 +137,83 @@ def test_format_text_contains_key_fields():
     assert "Missing null check." in text
     assert "service.py:42" in text
     assert "No guard for None input." in text
+
+
+def _finding(
+    *,
+    severity: str = "high",
+    category: str = "resource",
+    location: str = "app.py:10",
+    issue: str = "File is opened without being closed",
+) -> Finding:
+    return Finding(
+        severity=severity,
+        category=category,
+        location=location,
+        issue=issue,
+        evidence="f = open(path)",
+        suggestion="Use a with statement.",
+    )
+
+
+def test_dedupe_findings_merges_same_root_cause():
+    findings = [
+        _finding(issue="File is opened without being closed"),
+        _finding(issue="File opened without being closed"),
+    ]
+    assert len(dedupe_findings(findings)) == 1
+
+
+def test_dedupe_findings_merges_same_issue_on_another_line():
+    findings = [
+        _finding(location="db.py:10", issue="Database connection is never closed"),
+        _finding(location="db.py:18", issue="Database connection is never closed"),
+    ]
+    assert len(dedupe_findings(findings)) == 1
+
+
+def test_dedupe_findings_keeps_distinct_issues_in_the_same_file():
+    findings = [
+        _finding(issue="File is opened without being closed"),
+        _finding(issue="Database connection is never closed"),
+    ]
+    assert len(dedupe_findings(findings)) == 2
+
+
+def test_dedupe_findings_keeps_the_higher_severity():
+    findings = [
+        _finding(severity="medium"),
+        _finding(severity="high"),
+    ]
+    deduped = dedupe_findings(findings)
+    assert len(deduped) == 1
+    assert deduped[0].severity == "high"
+
+
+def test_review_result_dedupes_and_updates_raw_findings():
+    result = ReviewResult.from_dict(
+        {
+            "summary": "Two reports of one leak.",
+            "verdict": "request_changes",
+            "findings": [
+                {
+                    "severity": "high",
+                    "category": "resource",
+                    "location": "app.py:10",
+                    "issue": "File is opened without being closed",
+                    "evidence": "f = open(path)",
+                    "suggestion": "Use with.",
+                },
+                {
+                    "severity": "high",
+                    "category": "resource",
+                    "location": "app.py:10",
+                    "issue": "File opened without being closed",
+                    "evidence": "f = open(path)",
+                    "suggestion": "Use with.",
+                },
+            ],
+        }
+    )
+    assert len(result.findings) == 1
+    assert len(result.raw["findings"]) == 1
