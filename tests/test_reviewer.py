@@ -29,6 +29,10 @@ def test_system_prompt_covers_full_review_rubric():
     assert "Bug detection" in SYSTEM_PROMPT
     assert "Security analysis" in SYSTEM_PROMPT
     assert "Performance analysis" in SYSTEM_PROMPT
+    assert "list membership checks inside loops" in SYSTEM_PROMPT
+    assert "set or dictionary lookups" in SYSTEM_PROMPT
+    assert "Big-O notation" in SYSTEM_PROMPT
+    assert "Consider input size before assigning severity" in SYSTEM_PROMPT
     assert "Resource management" in SYSTEM_PROMPT
     assert "Code quality" in SYSTEM_PROMPT
     assert "high: critical security" in SYSTEM_PROMPT

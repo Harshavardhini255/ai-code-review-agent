@@ -18,7 +18,7 @@ It checks for:
 - Weak authentication or authorization
 - Unsafe input handling and missing validation
 - Sensitive data exposure (secrets/PII leaks, plaintext secrets)
-- Performance problems with a concrete cost (nested scans, repeated work in loops, N+1 queries, unnecessary copies)
+- Performance problems with a concrete cost and Big-O explanation (list membership in loops, nested scans, repeated work, N+1 queries, unnecessary copies; set/dict lookup suggestions)
 - Resource management leaks (files, database connections, cursors, and sockets without cleanup)
 
 Repeated reports of the same root cause are collapsed into one finding, keeping the highest severity.
