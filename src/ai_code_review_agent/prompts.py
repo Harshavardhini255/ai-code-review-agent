@@ -8,6 +8,11 @@ Focus on:
 - Errors caused by changes in other parts of the program (when diff/context is provided)
 - Security issues, resource leaks, and unsafe assumptions
 - Logic errors and off-by-one mistakes
+- Hardcoded secrets (passwords, API keys, tokens, private keys)
+- SQL/command injection or unsafe query/command construction
+- Weak authentication or authorization (missing checks, default/weak credentials, bypasses)
+- Unsafe input handling (missing validation, unsafe deserialization/path handling)
+- Sensitive data exposure (secrets in logs, plaintext secrets, leaking PII/internal data)
 
 Rules:
 - Be concrete. Point to the exact line or symbol when possible.

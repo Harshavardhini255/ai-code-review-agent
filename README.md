@@ -13,6 +13,11 @@ It checks for:
 - Missing conditions and edge cases
 - Errors caused by changes in other parts of the program (diff-aware review)
 - Security and logic issues
+- Hardcoded passwords, API keys, and other secrets
+- SQL/command injection and unsafe query building
+- Weak authentication or authorization
+- Unsafe input handling and missing validation
+- Sensitive data exposure (secrets/PII leaks, plaintext secrets)
 
 ## How it works
 
